@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Bootstrap a fresh SteamOS installation with:
 #   1. OpenSSH server enabled (+ optional authorized_keys)
-#   2. georgesak/SteamOS-Chromoting (rootless Chrome Remote Desktop)
-#   3. georgesak/SteamOS-MCE (MCE Controller TCP server on port 5151)
+#   2. Wake-on-LAN (Magic Packet) enabled persistently
+#   3. georgesak/SteamOS-Chromoting (rootless Chrome Remote Desktop)
+#   4. georgesak/SteamOS-MCE (MCE Controller TCP server on port 5151)
 #
 # Safe for immutable SteamOS: never modifies /usr and never disables steamos-readonly.
 
@@ -18,10 +19,15 @@ GO_VERSION_URL="https://go.dev/VERSION?m=text"
 GO_FALLBACK_VERSION="go1.24.0"
 
 DO_SSH=1
+DO_WOL=1
 DO_CHROMOTING=1
 DO_MCE=1
 
 SSH_KEYS=()
+WOL_IFACE=""
+WOL_INTERFACES=()
+WOL_NM_CONFIGURED=0
+WOL_UDEV_CONFIGURED=0
 CRD_CODE=""
 CRD_PIN=""
 CRD_NAME=""
@@ -64,17 +70,22 @@ usage() {
     cat <<'EOF'
 Usage: bootstrap.sh [options]
 
-Bootstrap a fresh SteamOS installation by enabling SSH and installing
-SteamOS-Chromoting and SteamOS-MCE without touching /usr or disabling steamos-readonly.
+Bootstrap a fresh SteamOS installation by enabling SSH and Wake-on-LAN and
+installing SteamOS-Chromoting and SteamOS-MCE without touching /usr or
+disabling steamos-readonly.
 
 Component selection:
   --skip-ssh              Skip enabling the SSH service
+  --skip-wol              Skip enabling Wake-on-LAN
   --skip-chromoting       Skip installing SteamOS-Chromoting
   --skip-mce              Skip installing SteamOS-MCE
 
 SSH options:
   --ssh-key <key|path>    Add an SSH public key string or .pub file to ~/.ssh/authorized_keys
                           (can be specified multiple times)
+
+Wake-on-LAN options:
+  --wol-iface <iface>     Target a specific Ethernet interface (default: all physical wired NICs)
 
 SteamOS-Chromoting options:
   --crd-code <code|cmd>   OAuth code (or pasted snippet) from https://remotedesktop.google.com/headless
@@ -113,6 +124,10 @@ parse_args() {
                 DO_SSH=0
                 shift
                 ;;
+            --skip-wol)
+                DO_WOL=0
+                shift
+                ;;
             --skip-chromoting)
                 DO_CHROMOTING=0
                 shift
@@ -128,6 +143,15 @@ parse_args() {
                 ;;
             --ssh-key=*)
                 SSH_KEYS+=("${1#--ssh-key=}")
+                shift
+                ;;
+            --wol-iface)
+                require_arg_value "$1" "$#"
+                WOL_IFACE="$2"
+                shift 2
+                ;;
+            --wol-iface=*)
+                WOL_IFACE="${1#--wol-iface=}"
                 shift
                 ;;
             --crd-code)
@@ -211,6 +235,10 @@ parse_args() {
         esac
     done
 
+    if [[ -n "$WOL_IFACE" && ! "$WOL_IFACE" =~ ^[a-zA-Z0-9._:@-]+$ ]]; then
+        die "Invalid --wol-iface '$WOL_IFACE': contains unsupported characters."
+    fi
+
     if [[ -n "$CRD_PIN" && ! "$CRD_PIN" =~ ^[0-9]{6,}$ ]]; then
         die "Invalid --crd-pin: PIN must be at least 6 numeric digits (0-9)."
     fi
@@ -239,8 +267,8 @@ preflight_checks() {
         die "Do not run this script as root or with sudo. Run as your normal SteamOS user (e.g. 'deck')."
     fi
 
-    if [[ "$DO_SSH" -eq 0 && "$DO_CHROMOTING" -eq 0 && "$DO_MCE" -eq 0 ]]; then
-        log "All steps skipped (--skip-ssh, --skip-chromoting, --skip-mce). Nothing to do."
+    if [[ "$DO_SSH" -eq 0 && "$DO_WOL" -eq 0 && "$DO_CHROMOTING" -eq 0 && "$DO_MCE" -eq 0 ]]; then
+        log "All steps skipped (--skip-ssh, --skip-wol, --skip-chromoting, --skip-mce). Nothing to do."
         exit 0
     fi
 
@@ -251,7 +279,7 @@ preflight_checks() {
             missing+=("$cmd")
         fi
     done
-    if [[ "$DO_SSH" -eq 1 || "$DO_MCE" -eq 1 ]]; then
+    if [[ "$DO_SSH" -eq 1 || "$DO_WOL" -eq 1 || "$DO_MCE" -eq 1 ]]; then
         if ! command -v sudo >/dev/null 2>&1; then
             missing+=("sudo")
         fi
@@ -283,7 +311,7 @@ preflight_checks() {
 }
 
 ensure_sudo_ready() {
-    if [[ "$DO_SSH" -eq 0 && "$DO_MCE" -eq 0 ]]; then
+    if [[ "$DO_SSH" -eq 0 && "$DO_WOL" -eq 0 && "$DO_MCE" -eq 0 ]]; then
         return 0
     fi
 
@@ -365,7 +393,7 @@ install_ssh_keys() {
 }
 
 enable_ssh() {
-    log "Step 1/3: Enabling SSH..."
+    log "Step 1/4: Enabling SSH..."
     detect_ssh_unit
     sudo systemctl enable --now "$SSH_UNIT"
     install_ssh_keys
@@ -374,6 +402,117 @@ enable_ssh() {
         die "SSH service ($SSH_UNIT) failed to reach active state."
     fi
     log "SSH service ($SSH_UNIT) is enabled and active."
+}
+
+detect_ethernet_interfaces() {
+    WOL_INTERFACES=()
+    if [[ -n "$WOL_IFACE" ]]; then
+        if [[ -d "/sys/class/net/$WOL_IFACE" ]]; then
+            WOL_INTERFACES+=("$WOL_IFACE")
+        else
+            warn "Interface '$WOL_IFACE' is not currently present under /sys/class/net; persistent Wake-on-LAN rules will still be installed for it."
+        fi
+        return 0
+    fi
+
+    local net_path iface net_type
+    for net_path in /sys/class/net/*; do
+        [[ -e "$net_path" ]] || continue
+        iface="${net_path##*/}"
+        [[ "$iface" == "lo" ]] && continue
+        [[ -e "$net_path/device" ]] || continue
+        [[ -d "$net_path/wireless" || -d "$net_path/phy80211" ]] && continue
+        net_type="$(cat "$net_path/type" 2>/dev/null || true)"
+        [[ "$net_type" == "1" ]] || continue
+        WOL_INTERFACES+=("$iface")
+    done
+}
+
+enable_wol() {
+    log "Step 2/4: Enabling Wake-on-LAN..."
+    detect_ethernet_interfaces
+
+    # Layer 1: NetworkManager persistent drop-in
+    if [[ -d /etc/NetworkManager ]] || command -v nmcli >/dev/null 2>&1; then
+        local tmp_nm="$TMP_WORK_DIR/90-steamos-wol.conf"
+        if [[ -n "$WOL_IFACE" ]]; then
+            cat > "$tmp_nm" <<EOF
+[connection-steamos-wol]
+match-device=interface-name:$WOL_IFACE
+ethernet.wake-on-lan=magic
+EOF
+        else
+            cat > "$tmp_nm" <<'EOF'
+[connection]
+ethernet.wake-on-lan=magic
+EOF
+        fi
+        sudo install -d -m 0755 /etc/NetworkManager/conf.d
+        sudo install -m 0644 "$tmp_nm" /etc/NetworkManager/conf.d/90-steamos-wol.conf
+        WOL_NM_CONFIGURED=1
+    fi
+
+    # Layer 2: Update existing NetworkManager Ethernet profiles and reapply live
+    if command -v nmcli >/dev/null 2>&1; then
+        sudo nmcli general reload conf 2>/dev/null || true
+
+        local uuid type dev bound_iface
+        while IFS=':' read -r uuid type dev; do
+            [[ "$type" == "802-3-ethernet" ]] || continue
+            if [[ -n "$WOL_IFACE" ]]; then
+                bound_iface="$(nmcli -g connection.interface-name connection show "$uuid" 2>/dev/null || true)"
+                if [[ "$dev" != "$WOL_IFACE" && "$bound_iface" != "$WOL_IFACE" ]]; then
+                    continue
+                fi
+            fi
+            sudo nmcli connection modify "$uuid" 802-3-ethernet.wake-on-lan magic
+        done < <(nmcli -t -f UUID,TYPE,DEVICE connection show 2>/dev/null || true)
+
+        local state
+        while IFS=':' read -r dev type state; do
+            [[ "$type" == "ethernet" && "$state" == "connected" ]] || continue
+            if [[ -n "$WOL_IFACE" && "$dev" != "$WOL_IFACE" ]]; then
+                continue
+            fi
+            sudo nmcli device reapply "$dev" 2>/dev/null || true
+        done < <(nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null || true)
+    fi
+
+    # Layer 3: udev rule + immediate ethtool application (when ethtool is present)
+    local ethtool_bin=""
+    ethtool_bin="$(command -v ethtool 2>/dev/null || true)"
+    if [[ -n "$ethtool_bin" ]]; then
+        local tmp_udev="$TMP_WORK_DIR/90-steamos-wol.rules"
+        if [[ -n "$WOL_IFACE" ]]; then
+            printf 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="%s", RUN+="%s -s $name wol g"\n' \
+                "$WOL_IFACE" "$ethtool_bin" > "$tmp_udev"
+        else
+            printf 'ACTION=="add", SUBSYSTEM=="net", DRIVERS=="?*", ATTR{type}=="1", ENV{DEVTYPE}!="wlan", RUN+="%s -s $name wol g"\n' \
+                "$ethtool_bin" > "$tmp_udev"
+        fi
+        sudo install -d -m 0755 /etc/udev/rules.d
+        sudo install -m 0644 "$tmp_udev" /etc/udev/rules.d/90-steamos-wol.rules
+        sudo udevadm control --reload 2>/dev/null || true
+        WOL_UDEV_CONFIGURED=1
+
+        if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
+            local iface ethtool_out
+            for iface in "${WOL_INTERFACES[@]}"; do
+                ethtool_out="$(sudo "$ethtool_bin" "$iface" 2>/dev/null || true)"
+                if printf '%s\n' "$ethtool_out" | grep -Eq 'Supports Wake-on:.*g'; then
+                    sudo "$ethtool_bin" -s "$iface" wol g || warn "Failed to apply 'wol g' on $iface via ethtool."
+                elif printf '%s\n' "$ethtool_out" | grep -q 'Supports Wake-on:'; then
+                    warn "Interface '$iface' does not report MagicPacket ('g') Wake-on-LAN support."
+                fi
+            done
+        fi
+    fi
+
+    if [[ "$WOL_NM_CONFIGURED" -eq 0 && "$WOL_UDEV_CONFIGURED" -eq 0 ]]; then
+        warn "Neither NetworkManager nor ethtool was found; Wake-on-LAN could not be configured automatically."
+    else
+        log "Wake-on-LAN (Magic Packet) configuration complete."
+    fi
 }
 
 extract_crd_code_from_input() {
@@ -391,7 +530,7 @@ has_crd_host_config() {
 }
 
 install_chromoting() {
-    log "Step 2/3: Installing SteamOS-Chromoting..."
+    log "Step 3/4: Installing SteamOS-Chromoting..."
     local tarball="$TMP_WORK_DIR/steamos-chromoting.tar.gz"
     local extract_dir="$TMP_WORK_DIR/chromoting"
 
@@ -554,7 +693,7 @@ configure_mce_env() {
 }
 
 install_mce() {
-    log "Step 3/3: Installing SteamOS-MCE..."
+    log "Step 4/4: Installing SteamOS-MCE..."
     local tarball="$TMP_WORK_DIR/steamos-mce.tar.gz"
     local extract_dir="$TMP_WORK_DIR/mce-src"
 
@@ -606,6 +745,40 @@ print_summary() {
         else
             printf '  Connect   : ssh %s@%s.local\n' "$USER" "$host_name"
         fi
+    fi
+
+    if [[ "$DO_WOL" -eq 1 ]]; then
+        printf '\n[Wake-on-LAN]\n'
+        local wol_layers=()
+        [[ "$WOL_NM_CONFIGURED" -eq 1 ]] && wol_layers+=("/etc/NetworkManager/conf.d/90-steamos-wol.conf")
+        [[ "$WOL_UDEV_CONFIGURED" -eq 1 ]] && wol_layers+=("/etc/udev/rules.d/90-steamos-wol.rules")
+        if [[ "${#wol_layers[@]}" -gt 0 ]]; then
+            printf '  Mode      : Magic Packet (g)\n'
+            printf '  Config    : %s\n' "${wol_layers[*]}"
+        else
+            printf '  Status    : Not configured (NetworkManager and ethtool not found)\n'
+        fi
+
+        if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
+            local iface mac wol_state
+            for iface in "${WOL_INTERFACES[@]}"; do
+                mac="$(cat "/sys/class/net/$iface/address" 2>/dev/null || printf 'unknown')"
+                wol_state=""
+                if command -v ethtool >/dev/null 2>&1; then
+                    wol_state="$(sudo ethtool "$iface" 2>/dev/null | awk -F': ' '/^[[:space:]]*Wake-on:/ {print $2; exit}' || true)"
+                fi
+                if [[ -n "$wol_state" ]]; then
+                    printf '  NIC       : %s (MAC %s, Wake-on: %s)\n' "$iface" "$mac" "$wol_state"
+                else
+                    printf '  NIC       : %s (MAC %s)\n' "$iface" "$mac"
+                fi
+            done
+        elif [[ -n "$WOL_IFACE" ]]; then
+            printf '  NIC       : %s (not currently attached; rules active for future attach)\n' "$WOL_IFACE"
+        else
+            printf '  NIC       : None attached now (rules apply automatically when wired NIC connects)\n'
+        fi
+        printf '  BIOS Note : Ensure Wake-on-LAN / Power On by PCI-E is enabled and ErP is disabled.\n'
     fi
 
     if [[ "$DO_CHROMOTING" -eq 1 ]]; then
@@ -670,6 +843,9 @@ main() {
 
     if [[ "$DO_SSH" -eq 1 ]]; then
         enable_ssh
+    fi
+    if [[ "$DO_WOL" -eq 1 ]]; then
+        enable_wol
     fi
     if [[ "$DO_CHROMOTING" -eq 1 ]]; then
         install_chromoting
