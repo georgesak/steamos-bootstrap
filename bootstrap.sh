@@ -18,6 +18,18 @@ MCE_RELEASE_URLS=(
 GO_VERSION_URL="https://go.dev/VERSION?m=text"
 GO_FALLBACK_VERSION="go1.24.0"
 
+ARCH=""
+CHROMOTING_SUPPORTED=1
+STEP_CURRENT=0
+STEP_TOTAL=0
+
+C_BOLD=""
+C_DIM=""
+C_CYAN=""
+C_GREEN=""
+C_YELLOW=""
+C_RESET=""
+
 DO_SSH=1
 DO_WOL=1
 DO_CHROMOTING=1
@@ -43,6 +55,28 @@ SUDO_KEEPALIVE_PID=""
 SSH_UNIT="sshd.service"
 GO_ARCH=""
 
+reset_config() {
+    DO_SSH=1
+    DO_WOL=1
+    DO_CHROMOTING=1
+    DO_MCE=1
+
+    SSH_KEYS=()
+    WOL_IFACE=""
+    WOL_INTERFACES=()
+    WOL_NM_CONFIGURED=0
+    WOL_UDEV_CONFIGURED=0
+    CRD_CODE=""
+    CRD_PIN=""
+    CRD_NAME=""
+    CRD_GUI_MODE=""
+
+    MCE_BIN=""
+    MCE_ALLOW=""
+    MCE_PORT=""
+    GO_VERSION_OVERRIDE=""
+}
+
 log() {
     printf '[steamos-bootstrap] %s\n' "$*"
 }
@@ -56,6 +90,11 @@ die() {
     exit 1
 }
 
+next_step() {
+    STEP_CURRENT=$((STEP_CURRENT + 1))
+    log "Step ${STEP_CURRENT}/${STEP_TOTAL}: $*"
+}
+
 cleanup() {
     if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
         kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
@@ -65,211 +104,144 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'printf "\n[steamos-bootstrap] Interrupted by user.\n" >&2; exit 130' INT
 
 usage() {
     cat <<'EOF'
-Usage: bootstrap.sh [options]
+Usage: bootstrap.sh [-h|--help]
 
-Bootstrap a fresh SteamOS installation by enabling SSH and Wake-on-LAN and
-installing SteamOS-Chromoting and SteamOS-MCE without touching /usr or
-disabling steamos-readonly.
+Interactive bootstrap wizard for a fresh SteamOS installation. Guides you
+through enabling OpenSSH and Wake-on-LAN and installing SteamOS-Chromoting
+and SteamOS-MCE without touching /usr or disabling steamos-readonly.
 
-Component selection:
-  --skip-ssh              Skip enabling the SSH service
-  --skip-wol              Skip enabling Wake-on-LAN
-  --skip-chromoting       Skip installing SteamOS-Chromoting
-  --skip-mce              Skip installing SteamOS-MCE
+Run directly or pipe via curl:
+  curl -fsSL https://raw.githubusercontent.com/georgesak/steamos-bootstrap/main/bootstrap.sh | bash
+  ./bootstrap.sh
 
-SSH options:
-  --ssh-key <key|path>    Add an SSH public key string or .pub file to ~/.ssh/authorized_keys
-                          (can be specified multiple times)
-
-Wake-on-LAN options:
-  --wol-iface <iface>     Target a specific Ethernet interface (default: all physical wired NICs)
-
-SteamOS-Chromoting options:
-  --crd-code <code|cmd>   OAuth code (or pasted snippet) from https://remotedesktop.google.com/headless
-  --crd-pin <digits>      6+ digit PIN for Chrome Remote Desktop host registration
-  --crd-name <name>       Display name for Chrome Remote Desktop
-  --crd-gui               Launch the Chromoting GUI pairing wizard after install if unregistered
-  --no-crd-gui            Do not prompt to launch the Chromoting GUI pairing wizard
-
-SteamOS-MCE options:
-  --mce-bin <path>        Use a precompiled local steamos-mce binary instead of downloading/building
-  --mce-allow <cidrs>     Set STEAMOS_MCE_ALLOW in /etc/default/steamos-mce (e.g. 192.168.1.0/24)
-  --mce-port <port>       Set STEAMOS_MCE_PORT in /etc/default/steamos-mce (1-65535, default 5151)
-  --go-version <goX.Y.Z>  Override Go toolchain version if building SteamOS-MCE from source
-
-General:
-  -h, --help              Show this help message and exit
+Options:
+  -h, --help    Show this help message and exit
 EOF
 }
 
 has_tty() {
-    (: </dev/tty) 2>/dev/null
+    (: </dev/tty && : >/dev/tty) 2>/dev/null
 }
 
-require_arg_value() {
-    local flag="$1"
-    local argc="$2"
-    if [[ "$argc" -lt 2 ]]; then
-        die "Missing value for $flag"
+init_colors() {
+    C_BOLD=""
+    C_DIM=""
+    C_CYAN=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_RESET=""
+    if [[ -z "${NO_COLOR:-}" && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]]; then
+        C_BOLD=$'\033[1m'
+        C_DIM=$'\033[2m'
+        C_CYAN=$'\033[36m'
+        C_GREEN=$'\033[32m'
+        C_YELLOW=$'\033[33m'
+        C_RESET=$'\033[0m'
     fi
+}
+
+tty_printf() {
+    printf "$@" >/dev/tty
+}
+
+trim_whitespace() {
+    local _tw_val="$1"
+    _tw_val="${_tw_val%$'\r'}"
+    _tw_val="${_tw_val#"${_tw_val%%[![:space:]]*}"}"
+    _tw_val="${_tw_val%"${_tw_val##*[![:space:]]}"}"
+    printf '%s' "$_tw_val"
+}
+
+normalize_path() {
+    local _np_val
+    _np_val="$(trim_whitespace "$1")"
+    if [[ ${#_np_val} -ge 2 ]]; then
+        if [[ ( "${_np_val:0:1}" == "'" && "${_np_val: -1}" == "'" ) || ( "${_np_val:0:1}" == '"' && "${_np_val: -1}" == '"' ) ]]; then
+            _np_val="${_np_val:1:${#_np_val}-2}"
+        fi
+    fi
+    if [[ "$_np_val" == "~" ]]; then
+        _np_val="$HOME"
+    elif [[ "$_np_val" == "~/"* ]]; then
+        _np_val="$HOME/${_np_val#"~/"}"
+    fi
+    printf '%s' "$_np_val"
+}
+
+prompt_input() {
+    local _pi_var="$1"
+    local _pi_prompt="$2"
+    local _pi_val=""
+    tty_printf '%s' "$_pi_prompt"
+    if ! IFS= read -r _pi_val </dev/tty; then
+        tty_printf '\n'
+        die "Aborted (end of input)."
+    fi
+    _pi_val="${_pi_val%$'\r'}"
+    printf -v "$_pi_var" '%s' "$_pi_val"
+}
+
+prompt_secret() {
+    local _ps_var="$1"
+    local _ps_prompt="$2"
+    local _ps_val=""
+    tty_printf '%s' "$_ps_prompt"
+    if ! IFS= read -r -s _ps_val </dev/tty; then
+        tty_printf '\n'
+        die "Aborted (end of input)."
+    fi
+    tty_printf '\n'
+    _ps_val="${_ps_val%$'\r'}"
+    printf -v "$_ps_var" '%s' "$_ps_val"
+}
+
+prompt_yes_no() {
+    local _pyn_prompt="$1"
+    local _pyn_default="${2:-y}"
+    local _pyn_hint="[Y/n]"
+    if [[ "$_pyn_default" == "n" ]]; then
+        _pyn_hint="[y/N]"
+    fi
+    local _pyn_ans=""
+    while true; do
+        prompt_input _pyn_ans "${_pyn_prompt} ${_pyn_hint}: "
+        _pyn_ans="$(trim_whitespace "$_pyn_ans")"
+        if [[ -z "$_pyn_ans" ]]; then
+            if [[ "$_pyn_default" == "y" ]]; then
+                return 0
+            fi
+            return 1
+        fi
+        case "${_pyn_ans,,}" in
+            y|yes) return 0 ;;
+            n|no) return 1 ;;
+            *) tty_printf '  Please answer y or n.\n' ;;
+        esac
+    done
 }
 
 parse_args() {
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --skip-ssh)
-                DO_SSH=0
-                shift
-                ;;
-            --skip-wol)
-                DO_WOL=0
-                shift
-                ;;
-            --skip-chromoting)
-                DO_CHROMOTING=0
-                shift
-                ;;
-            --skip-mce)
-                DO_MCE=0
-                shift
-                ;;
-            --ssh-key)
-                require_arg_value "$1" "$#"
-                SSH_KEYS+=("$2")
-                shift 2
-                ;;
-            --ssh-key=*)
-                SSH_KEYS+=("${1#--ssh-key=}")
-                shift
-                ;;
-            --wol-iface)
-                require_arg_value "$1" "$#"
-                WOL_IFACE="$2"
-                shift 2
-                ;;
-            --wol-iface=*)
-                WOL_IFACE="${1#--wol-iface=}"
-                shift
-                ;;
-            --crd-code)
-                require_arg_value "$1" "$#"
-                CRD_CODE="$2"
-                shift 2
-                ;;
-            --crd-code=*)
-                CRD_CODE="${1#--crd-code=}"
-                shift
-                ;;
-            --crd-pin)
-                require_arg_value "$1" "$#"
-                CRD_PIN="$2"
-                shift 2
-                ;;
-            --crd-pin=*)
-                CRD_PIN="${1#--crd-pin=}"
-                shift
-                ;;
-            --crd-name)
-                require_arg_value "$1" "$#"
-                CRD_NAME="$2"
-                shift 2
-                ;;
-            --crd-name=*)
-                CRD_NAME="${1#--crd-name=}"
-                shift
-                ;;
-            --crd-gui)
-                CRD_GUI_MODE="always"
-                shift
-                ;;
-            --no-crd-gui)
-                CRD_GUI_MODE="never"
-                shift
-                ;;
-            --mce-bin)
-                require_arg_value "$1" "$#"
-                MCE_BIN="$2"
-                shift 2
-                ;;
-            --mce-bin=*)
-                MCE_BIN="${1#--mce-bin=}"
-                shift
-                ;;
-            --mce-allow)
-                require_arg_value "$1" "$#"
-                MCE_ALLOW="$2"
-                shift 2
-                ;;
-            --mce-allow=*)
-                MCE_ALLOW="${1#--mce-allow=}"
-                shift
-                ;;
-            --mce-port)
-                require_arg_value "$1" "$#"
-                MCE_PORT="$2"
-                shift 2
-                ;;
-            --mce-port=*)
-                MCE_PORT="${1#--mce-port=}"
-                shift
-                ;;
-            --go-version)
-                require_arg_value "$1" "$#"
-                GO_VERSION_OVERRIDE="$2"
-                shift 2
-                ;;
-            --go-version=*)
-                GO_VERSION_OVERRIDE="${1#--go-version=}"
-                shift
-                ;;
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            *)
-                die "Unknown argument: $1 (use --help for usage)"
-                ;;
-        esac
-    done
-
-    if [[ -n "$WOL_IFACE" && ! "$WOL_IFACE" =~ ^[a-zA-Z0-9._:@-]+$ ]]; then
-        die "Invalid --wol-iface '$WOL_IFACE': contains unsupported characters."
+    if [[ $# -eq 0 ]]; then
+        return 0
     fi
-
-    if [[ -n "$CRD_PIN" && ! "$CRD_PIN" =~ ^[0-9]{6,}$ ]]; then
-        die "Invalid --crd-pin: PIN must be at least 6 numeric digits (0-9)."
+    if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+        usage
+        exit 0
     fi
-
-    if [[ -n "$MCE_PORT" ]]; then
-        if [[ ! "$MCE_PORT" =~ ^[0-9]+$ ]] || (( MCE_PORT < 1 || MCE_PORT > 65535 )); then
-            die "Invalid --mce-port '$MCE_PORT': must be an integer between 1 and 65535."
-        fi
-    fi
-
-    if [[ -n "$MCE_ALLOW" && "$MCE_ALLOW" == *$'\n'* ]]; then
-        die "Invalid --mce-allow: value must not contain newlines."
-    fi
-
-    if [[ -n "$GO_VERSION_OVERRIDE" && ! "$GO_VERSION_OVERRIDE" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-        die "Invalid --go-version '$GO_VERSION_OVERRIDE': expected format like go1.24.0."
-    fi
-
-    if [[ -n "$MCE_BIN" && ! -f "$MCE_BIN" ]]; then
-        die "Specified --mce-bin file does not exist: $MCE_BIN"
-    fi
+    die "This script is interactive and does not accept CLI options (got: $1). Run without arguments, or use --help."
 }
 
-preflight_checks() {
+preflight_early() {
     if [[ "$(id -u)" -eq 0 ]]; then
         die "Do not run this script as root or with sudo. Run as your normal SteamOS user (e.g. 'deck')."
     fi
 
-    if [[ "$DO_SSH" -eq 0 && "$DO_WOL" -eq 0 && "$DO_CHROMOTING" -eq 0 && "$DO_MCE" -eq 0 ]]; then
-        log "All steps skipped (--skip-ssh, --skip-wol, --skip-chromoting, --skip-mce). Nothing to do."
-        exit 0
+    if ! has_tty; then
+        die "Interactive terminal (/dev/tty) required. Run this script in Konsole or an interactive SSH session."
     fi
 
     local missing=()
@@ -279,35 +251,385 @@ preflight_checks() {
             missing+=("$cmd")
         fi
     done
-    if [[ "$DO_SSH" -eq 1 || "$DO_WOL" -eq 1 || "$DO_MCE" -eq 1 ]]; then
-        if ! command -v sudo >/dev/null 2>&1; then
-            missing+=("sudo")
-        fi
-    fi
     if [[ "${#missing[@]}" -gt 0 ]]; then
         die "Missing required command(s): ${missing[*]}"
     fi
 
-    local arch
-    arch="$(uname -m)"
-    case "$arch" in
+    ARCH="$(uname -m)"
+    case "$ARCH" in
         x86_64)
             GO_ARCH="amd64"
+            CHROMOTING_SUPPORTED=1
             ;;
         aarch64|arm64)
             GO_ARCH="arm64"
-            if [[ "$DO_CHROMOTING" -eq 1 ]]; then
-                die "SteamOS-Chromoting release tarball requires x86_64 (detected '$arch'). Use --skip-chromoting if unintended."
-            fi
+            CHROMOTING_SUPPORTED=0
             ;;
         *)
-            if [[ "$DO_CHROMOTING" -eq 1 || "$DO_MCE" -eq 1 ]]; then
-                die "Unsupported CPU architecture: $arch"
-            fi
+            GO_ARCH=""
+            CHROMOTING_SUPPORTED=0
             ;;
     esac
+}
+
+preflight_post_wizard() {
+    if [[ "$DO_SSH" -eq 1 || "$DO_WOL" -eq 1 || "$DO_MCE" -eq 1 ]]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            die "Missing required command(s): sudo"
+        fi
+    fi
+
+    if [[ "$DO_MCE" -eq 1 && -z "$GO_ARCH" && -z "$MCE_BIN" ]]; then
+        die "Unsupported CPU architecture for SteamOS-MCE automatic install: $ARCH"
+    fi
 
     TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/steamos-bootstrap.XXXXXX")"
+}
+
+prompt_ssh_config() {
+    tty_printf '\n%s[1/4] OpenSSH Server%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    if ! prompt_yes_no "Enable OpenSSH server (sshd)?" "y"; then
+        DO_SSH=0
+        return 0
+    fi
+    DO_SSH=1
+
+    if prompt_yes_no "Add SSH public key(s) to ~/.ssh/authorized_keys?" "n"; then
+        local raw cand
+        while true; do
+            prompt_input raw "  SSH public key or .pub file path (Enter to finish): "
+            raw="$(trim_whitespace "$raw")"
+            [[ -z "$raw" ]] && break
+
+            cand="$(normalize_path "$raw")"
+            if [[ -f "$cand" ]]; then
+                SSH_KEYS+=("$cand")
+                tty_printf '    Added key file: %s\n' "$cand"
+            elif [[ "$raw" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-) ]]; then
+                SSH_KEYS+=("$raw")
+                tty_printf '    Added SSH public key.\n'
+            elif [[ "$cand" == */* || "$cand" == *.pub ]]; then
+                tty_printf '    File not found: %s\n' "$cand"
+            else
+                tty_printf '    Warning: Input does not look like a standard SSH public key.\n'
+                if prompt_yes_no "    Add it anyway?" "n"; then
+                    SSH_KEYS+=("$raw")
+                fi
+            fi
+        done
+    fi
+}
+
+prompt_wol_config() {
+    tty_printf '\n%s[2/4] Wake-on-LAN%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    if ! prompt_yes_no "Enable Wake-on-LAN (Magic Packet)?" "y"; then
+        DO_WOL=0
+        return 0
+    fi
+    DO_WOL=1
+
+    WOL_IFACE=""
+    detect_ethernet_interfaces
+
+    tty_printf '  Select target Ethernet interface:\n'
+    tty_printf '    1) All physical wired NICs (recommended)\n'
+    local idx=2 iface mac operstate
+    if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
+        for iface in "${WOL_INTERFACES[@]}"; do
+            mac="$(cat "/sys/class/net/$iface/address" 2>/dev/null || printf 'unknown')"
+            operstate="$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || printf 'unknown')"
+            tty_printf '    %d) %s (MAC %s, state: %s)\n' "$idx" "$iface" "$mac" "$operstate"
+            idx=$((idx + 1))
+        done
+    else
+        tty_printf '    %s(No wired NICs currently attached; option 1 installs persistent rules for future attach.)%s\n' "$C_DIM" "$C_RESET"
+    fi
+    tty_printf '    M) Enter a specific interface name manually\n'
+
+    local choice manual_iface
+    while true; do
+        prompt_input choice "  Choice [1]: "
+        choice="$(trim_whitespace "$choice")"
+        if [[ -z "$choice" || "$choice" == "1" ]]; then
+            WOL_IFACE=""
+            break
+        elif [[ "${choice,,}" == "m" ]]; then
+            while true; do
+                prompt_input manual_iface "  Interface name (e.g. enp3s0): "
+                manual_iface="$(trim_whitespace "$manual_iface")"
+                if [[ -n "$manual_iface" && "$manual_iface" =~ ^[a-zA-Z0-9._:@-]+$ ]]; then
+                    WOL_IFACE="$manual_iface"
+                    break 2
+                fi
+                tty_printf '  Invalid interface name. Allowed characters: a-z, A-Z, 0-9, ., _, :, @, -.\n'
+            done
+        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 2 && choice <= ${#WOL_INTERFACES[@]} + 1 )); then
+            WOL_IFACE="${WOL_INTERFACES[$((choice - 2))]}"
+            break
+        else
+            tty_printf '  Invalid selection.\n'
+        fi
+    done
+}
+
+prompt_chromoting_config() {
+    tty_printf '\n%s[3/4] SteamOS-Chromoting (Chrome Remote Desktop)%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    if [[ "$CHROMOTING_SUPPORTED" -eq 0 ]]; then
+        tty_printf '  Skipping: SteamOS-Chromoting requires x86_64 (detected %s).\n' "$ARCH"
+        DO_CHROMOTING=0
+        return 0
+    fi
+
+    if ! prompt_yes_no "Install SteamOS-Chromoting (Chrome Remote Desktop)?" "y"; then
+        DO_CHROMOTING=0
+        return 0
+    fi
+    DO_CHROMOTING=1
+
+    if has_crd_host_config; then
+        tty_printf '  Existing Chrome Remote Desktop registration detected; will upgrade and restart services.\n'
+        CRD_GUI_MODE="never"
+        return 0
+    fi
+
+    local default_choice="3"
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        default_choice="1"
+    fi
+
+    tty_printf '  How would you like to pair Chrome Remote Desktop?\n'
+    tty_printf '    1) Launch GUI pairing wizard after install\n'
+    tty_printf '    2) Pair now via headless auth code (https://remotedesktop.google.com/headless)\n'
+    tty_printf '    3) Skip pairing for now (install only)\n'
+
+    local choice raw_code extracted pin1 pin2
+    while true; do
+        prompt_input choice "  Choice [${default_choice}]: "
+        choice="$(trim_whitespace "$choice")"
+        [[ -z "$choice" ]] && choice="$default_choice"
+
+        case "$choice" in
+            1)
+                CRD_GUI_MODE="always"
+                break
+                ;;
+            2)
+                CRD_GUI_MODE="never"
+                while true; do
+                    prompt_input raw_code "  Auth code (or full headless command snippet): "
+                    raw_code="$(trim_whitespace "$raw_code")"
+                    extracted="$(extract_crd_code_from_input "$raw_code")"
+                    if [[ -n "$extracted" ]]; then
+                        CRD_CODE="$raw_code"
+                        break
+                    fi
+                    tty_printf '  Auth code cannot be empty.\n'
+                done
+                while true; do
+                    prompt_secret pin1 "  6+ digit numeric PIN: "
+                    if [[ ! "$pin1" =~ ^[0-9]{6,}$ ]]; then
+                        tty_printf '  PIN must be at least 6 numeric digits (0-9).\n'
+                        continue
+                    fi
+                    prompt_secret pin2 "  Confirm PIN: "
+                    if [[ "$pin1" != "$pin2" ]]; then
+                        tty_printf '  PINs do not match. Try again.\n'
+                        continue
+                    fi
+                    CRD_PIN="$pin1"
+                    break
+                done
+                prompt_input CRD_NAME "  Display name [$(uname -n)]: "
+                CRD_NAME="$(trim_whitespace "$CRD_NAME")"
+                break
+                ;;
+            3)
+                CRD_GUI_MODE="never"
+                break
+                ;;
+            *)
+                tty_printf '  Please choose 1, 2, or 3.\n'
+                ;;
+        esac
+    done
+}
+
+prompt_mce_config() {
+    tty_printf '\n%s[4/4] SteamOS-MCE (MCE Controller TCP Server)%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    if ! prompt_yes_no "Install SteamOS-MCE (MCE Controller TCP server on port 5151)?" "y"; then
+        DO_MCE=0
+        return 0
+    fi
+    DO_MCE=1
+
+    if prompt_yes_no "Customize SteamOS-MCE settings (port, IP allowlist, local binary)?" "n"; then
+        local port_in allow_in bin_in bin_norm go_in
+        while true; do
+            prompt_input port_in "  Listen port [5151]: "
+            port_in="$(trim_whitespace "$port_in")"
+            if [[ -z "$port_in" || "$port_in" == "5151" ]]; then
+                MCE_PORT=""
+                break
+            elif [[ "$port_in" =~ ^[0-9]+$ ]] && (( port_in >= 1 && port_in <= 65535 )); then
+                MCE_PORT="$port_in"
+                break
+            else
+                tty_printf '  Invalid port: must be an integer between 1 and 65535.\n'
+            fi
+        done
+
+        while true; do
+            prompt_input allow_in "  Allowed client CIDRs for STEAMOS_MCE_ALLOW (e.g. 192.168.1.0/24) [none]: "
+            allow_in="$(trim_whitespace "$allow_in")"
+            if [[ "$allow_in" == *$'\n'* ]]; then
+                tty_printf '  Value must not contain newlines.\n'
+            else
+                MCE_ALLOW="$allow_in"
+                break
+            fi
+        done
+
+        while true; do
+            prompt_input bin_in "  Path to precompiled local steamos-mce binary [auto-download/build]: "
+            bin_in="$(trim_whitespace "$bin_in")"
+            if [[ -z "$bin_in" ]]; then
+                MCE_BIN=""
+                break
+            fi
+            bin_norm="$(normalize_path "$bin_in")"
+            if [[ -f "$bin_norm" ]]; then
+                MCE_BIN="$bin_norm"
+                break
+            else
+                tty_printf '  File not found: %s\n' "$bin_norm"
+            fi
+        done
+
+        if [[ -z "$MCE_BIN" ]]; then
+            while true; do
+                prompt_input go_in "  Go version override if building from source (e.g. go1.24.0) [auto]: "
+                go_in="$(trim_whitespace "$go_in")"
+                if [[ -z "$go_in" ]]; then
+                    GO_VERSION_OVERRIDE=""
+                    break
+                elif [[ "$go_in" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+                    GO_VERSION_OVERRIDE="$go_in"
+                    break
+                else
+                    tty_printf '  Invalid Go version: expected format like go1.24.0.\n'
+                fi
+            done
+        fi
+    fi
+}
+
+print_selected_plan() {
+    tty_printf '\n%s=== Selected Configuration ===%s\n' "${C_BOLD}${C_GREEN}" "$C_RESET"
+
+    if [[ "$DO_SSH" -eq 1 ]]; then
+        if [[ "${#SSH_KEYS[@]}" -gt 0 ]]; then
+            tty_printf '  OpenSSH            : Enable (%d key entry/entries)\n' "${#SSH_KEYS[@]}"
+        else
+            tty_printf '  OpenSSH            : Enable (no extra keys)\n'
+        fi
+    else
+        tty_printf '  OpenSSH            : Skip\n'
+    fi
+
+    if [[ "$DO_WOL" -eq 1 ]]; then
+        if [[ -n "$WOL_IFACE" ]]; then
+            tty_printf '  Wake-on-LAN        : Enable (interface: %s)\n' "$WOL_IFACE"
+        else
+            tty_printf '  Wake-on-LAN        : Enable (all physical wired NICs)\n'
+        fi
+    else
+        tty_printf '  Wake-on-LAN        : Skip\n'
+    fi
+
+    if [[ "$DO_CHROMOTING" -eq 1 ]]; then
+        if has_crd_host_config; then
+            tty_printf '  SteamOS-Chromoting : Upgrade & restart existing host\n'
+        elif [[ -n "$CRD_CODE" ]]; then
+            tty_printf '  SteamOS-Chromoting : Install & pair via auth code (PIN: ******, name: %s)\n' "${CRD_NAME:-$(uname -n)}"
+        elif [[ "$CRD_GUI_MODE" == "always" ]]; then
+            tty_printf '  SteamOS-Chromoting : Install & launch GUI pairing wizard\n'
+        else
+            tty_printf '  SteamOS-Chromoting : Install only (pair later)\n'
+        fi
+    else
+        tty_printf '  SteamOS-Chromoting : Skip\n'
+    fi
+
+    if [[ "$DO_MCE" -eq 1 ]]; then
+        local mce_details="port ${MCE_PORT:-5151}"
+        if [[ -n "$MCE_ALLOW" ]]; then
+            mce_details="${mce_details}, allow ${MCE_ALLOW}"
+        else
+            mce_details="${mce_details}, allowlist unrestricted"
+        fi
+        if [[ -n "$MCE_BIN" ]]; then
+            mce_details="${mce_details}, local binary ${MCE_BIN}"
+        elif [[ -n "$GO_VERSION_OVERRIDE" ]]; then
+            mce_details="${mce_details}, Go ${GO_VERSION_OVERRIDE}"
+        fi
+        tty_printf '  SteamOS-MCE        : Install (%s)\n' "$mce_details"
+    else
+        tty_printf '  SteamOS-MCE        : Skip\n'
+    fi
+    tty_printf '\n'
+}
+
+run_interactive_wizard() {
+    local host_name
+    host_name="$(uname -n)"
+    local action=""
+
+    while true; do
+        reset_config
+
+        tty_printf '\n%s=== SteamOS Bootstrap Wizard ===%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+        tty_printf 'User: %s | Host: %s | Arch: %s\n' "$USER" "$host_name" "$ARCH"
+        tty_printf '%sSteamOS-safe: never modifies /usr or disables steamos-readonly.%s\n' "$C_DIM" "$C_RESET"
+        tty_printf '%sPress Enter to accept defaults shown in [brackets].%s\n' "$C_DIM" "$C_RESET"
+
+        prompt_ssh_config
+        prompt_wol_config
+        prompt_chromoting_config
+        prompt_mce_config
+
+        if [[ "$DO_SSH" -eq 0 && "$DO_WOL" -eq 0 && "$DO_CHROMOTING" -eq 0 && "$DO_MCE" -eq 0 ]]; then
+            tty_printf '\nNo components selected.\n'
+            prompt_input action "Reconfigure [r] or quit [Q]? "
+            action="$(trim_whitespace "$action")"
+            if [[ "${action,,}" == "r" || "${action,,}" == "reconfigure" ]]; then
+                continue
+            fi
+            log "No components selected. Exiting without changes."
+            exit 0
+        fi
+
+        print_selected_plan
+
+        while true; do
+            prompt_input action "Proceed with installation? [Y]es / [r]econfigure / [q]uit: "
+            action="$(trim_whitespace "$action")"
+            case "${action,,}" in
+                ""|y|yes)
+                    return 0
+                    ;;
+                r|reconfigure)
+                    break
+                    ;;
+                q|quit|n|no)
+                    log "Cancelled by user. No changes were made."
+                    exit 0
+                    ;;
+                *)
+                    tty_printf '  Please enter y, r, or q.\n'
+                    ;;
+            esac
+        done
+    done
 }
 
 ensure_sudo_ready() {
@@ -393,7 +715,7 @@ install_ssh_keys() {
 }
 
 enable_ssh() {
-    log "Step 1/4: Enabling SSH..."
+    next_step "Enabling SSH..."
     detect_ssh_unit
     sudo systemctl enable --now "$SSH_UNIT"
     install_ssh_keys
@@ -429,7 +751,7 @@ detect_ethernet_interfaces() {
 }
 
 enable_wol() {
-    log "Step 2/4: Enabling Wake-on-LAN..."
+    next_step "Enabling Wake-on-LAN..."
     detect_ethernet_interfaces
 
     # Layer 1: NetworkManager persistent drop-in
@@ -530,7 +852,7 @@ has_crd_host_config() {
 }
 
 install_chromoting() {
-    log "Step 3/4: Installing SteamOS-Chromoting..."
+    next_step "Installing SteamOS-Chromoting..."
     local tarball="$TMP_WORK_DIR/steamos-chromoting.tar.gz"
     local extract_dir="$TMP_WORK_DIR/chromoting"
 
@@ -693,7 +1015,7 @@ configure_mce_env() {
 }
 
 install_mce() {
-    log "Step 4/4: Installing SteamOS-MCE..."
+    next_step "Installing SteamOS-MCE..."
     local tarball="$TMP_WORK_DIR/steamos-mce.tar.gz"
     local extract_dir="$TMP_WORK_DIR/mce-src"
 
@@ -817,29 +1139,26 @@ maybe_launch_crd_wizard() {
         return 0
     fi
 
-    if [[ "$CRD_GUI_MODE" == "never" ]]; then
-        return 0
-    fi
-
     if [[ "$CRD_GUI_MODE" == "always" ]]; then
-        log "Launching SteamOS-Chromoting pairing wizard..."
-        "$crd_bin" gui install-wizard
-        return 0
-    fi
-
-    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && has_tty; then
-        local ans=""
-        read -r -p "Launch SteamOS-Chromoting pairing wizard now? [Y/n]: " ans </dev/tty || return 0
-        if [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]; then
+        if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+            log "Launching SteamOS-Chromoting pairing wizard..."
             "$crd_bin" gui install-wizard
+        else
+            warn "No active graphical session detected; run 'steamos-crd gui install-wizard' from Desktop Mode to pair."
         fi
     fi
 }
 
 main() {
     parse_args "$@"
-    preflight_checks
+    init_colors
+    preflight_early
+    run_interactive_wizard
+    preflight_post_wizard
     ensure_sudo_ready
+
+    STEP_TOTAL=$((DO_SSH + DO_WOL + DO_CHROMOTING + DO_MCE))
+    STEP_CURRENT=0
 
     if [[ "$DO_SSH" -eq 1 ]]; then
         enable_ssh

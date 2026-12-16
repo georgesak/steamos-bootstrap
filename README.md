@@ -26,42 +26,24 @@ chmod +x bootstrap.sh
 
 > **Note:** Run as your normal user (e.g. `deck`), **not** with `sudo`. If your fresh SteamOS user does not have a password yet, the script will prompt you to run `passwd` first so `sudo` and SSH password login work.
 
-## CLI Options
+## Interactive Setup
 
-| Option | Description |
-| :--- | :--- |
-| `--skip-ssh` | Skip enabling the SSH service |
-| `--skip-wol` | Skip enabling Wake-on-LAN |
-| `--skip-chromoting` | Skip installing SteamOS-Chromoting |
-| `--skip-mce` | Skip installing SteamOS-MCE |
-| `--ssh-key <key\|path>` | Add an SSH public key string or `.pub` file to `~/.ssh/authorized_keys` (repeatable) |
-| `--wol-iface <iface>` | Target a specific Ethernet interface for Wake-on-LAN (default: all physical wired NICs) |
-| `--crd-code <code\|cmd>` | OAuth code (or pasted snippet) from `https://remotedesktop.google.com/headless` |
-| `--crd-pin <digits>` | 6+ digit PIN for Chrome Remote Desktop host registration |
-| `--crd-name <name>` | Display name in Chrome Remote Desktop |
-| `--crd-gui` | Launch the Chromoting GUI pairing wizard after install if unregistered |
-| `--no-crd-gui` | Do not prompt to launch the Chromoting GUI pairing wizard |
-| `--mce-bin <path>` | Use a precompiled local `steamos-mce` binary |
-| `--mce-allow <cidrs>` | Set `STEAMOS_MCE_ALLOW` in `/etc/default/steamos-mce` (e.g. `192.168.1.0/24`) |
-| `--mce-port <port>` | Set `STEAMOS_MCE_PORT` in `/etc/default/steamos-mce` (`1–65535`, default `5151`) |
-| `--go-version <goX.Y.Z>` | Override Go version used when compiling `SteamOS-MCE` from source |
-| `-h`, `--help` | Show help and exit |
+`bootstrap.sh` runs as a guided interactive wizard (interactive-only; `-h` / `--help` prints usage). It reads directly from `/dev/tty`, so piping via `curl -fsSL ... | bash` works cleanly without extra flags.
 
-### Unattended / Pre-Configured Example
+Every prompt provides a sensible default shown in `[brackets]` — pressing `Enter` through the prompts performs a standard full setup:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/georgesak/steamos-bootstrap/main/bootstrap.sh | bash -s -- \
-  --ssh-key "ssh-ed25519 AAAA... user@workstation" \
-  --crd-code "4/0A..." \
-  --crd-pin "123456" \
-  --mce-allow "192.168.1.0/24"
-```
+1. **OpenSSH Server:** Enable `sshd` (`[Y/n]`) and optionally add one or more SSH public keys or `.pub` file paths to `~/.ssh/authorized_keys` (`[y/N]`).
+2. **Wake-on-LAN:** Enable Magic Packet Wake-on-LAN (`[Y/n]`), choosing all physical wired NICs (recommended), a specific detected NIC, or a manually entered interface name.
+3. **SteamOS-Chromoting:** Install Chrome Remote Desktop (`[Y/n]`, automatically skipped on non-`x86_64` hosts) and choose how to pair: launch the GUI pairing wizard after install, enter a headless auth code and 6+ digit PIN immediately, or skip pairing for later.
+4. **SteamOS-MCE:** Install the MCE Controller TCP server (`[Y/n]`), with an optional customization prompt (`[y/N]`) for listen port (default `5151`), `STEAMOS_MCE_ALLOW` client CIDRs, a local precompiled `steamos-mce` binary path, or a Go toolchain version override.
+
+Before making any changes, the wizard displays a summary of your selections and lets you **Proceed**, **Reconfigure**, or **Quit**.
 
 ## How `SteamOS-MCE` Is Installed on Immutable SteamOS
 
 `bootstrap.sh` obtains the `steamos-mce` binary in order without writing to `/usr`:
 
-1. Uses `--mce-bin <path>` if provided.
+1. Uses a local `steamos-mce` binary path if you provided one during the SteamOS-MCE customization prompt.
 2. Checks for a prebuilt ELF binary on `georgesak/SteamOS-MCE` GitHub Releases.
 3. Uses a system `go` compiler if already installed.
 4. Otherwise downloads an official Go Linux tarball into a temporary `/tmp` directory, compiles the pure-stdlib static `steamos-mce` binary, installs it to `~/.local/bin/steamos-mce` (with systemd unit & Polkit rule in `/etc`), and deletes the temporary Go toolchain on exit.
@@ -70,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/georgesak/steamos-bootstrap/main/bo
 
 - **SSH:** Connect via `ssh deck@<steamos-ip>`.
 - **Wake-on-LAN:** Writes `/etc/NetworkManager/conf.d/90-steamos-wol.conf`, updates existing NetworkManager Ethernet profiles (`802-3-ethernet.wake-on-lan=magic`), and installs `/etc/udev/rules.d/90-steamos-wol.rules` when `ethtool` is available. The summary prints detected wired interface MAC addresses. Make sure **Wake-on-LAN** / **Power On by PCI-E** is enabled and **ErP** is disabled in your BIOS/UEFI.
-- **Chrome Remote Desktop:** If you didn't pass `--crd-code`, complete pairing via the prompted GUI wizard, by launching **SteamOS Chromoting** from the KDE Application Launcher, or by running:
+- **Chrome Remote Desktop:** If you chose to skip pairing during interactive setup, pair anytime via the **SteamOS Chromoting** entry in the KDE Application Launcher (`steamos-crd gui install-wizard`) or by running:
   ```bash
   ~/.local/share/steamos-chromoting/bin/steamos-crd setup --code="<AUTH_CODE>" --pin="<6_DIGIT_PIN>"
   ```
