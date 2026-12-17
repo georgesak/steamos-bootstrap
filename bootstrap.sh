@@ -16,6 +16,16 @@ MCE_ENV_FILE="/etc/default/steamos-mce"
 GO_VERSION_URL="https://go.dev/VERSION?m=text"
 GO_FALLBACK_VERSION="go1.24.0"
 
+CURL_CONNECT_TIMEOUT=15
+CURL_MAX_TIME=300
+CHROMOTING_VERSION="${CHROMOTING_VERSION:-}"
+CHROMOTING_SHA256="${CHROMOTING_SHA256:-}"
+MCE_VERSION="${MCE_VERSION:-}"
+MCE_REPO_SHA256="${MCE_REPO_SHA256:-}"
+MCE_BIN_SHA256="${MCE_BIN_SHA256:-}"
+SSHD_CONFIG_FILE="/etc/ssh/sshd_config"
+SSHD_DROPIN_FILE="/etc/ssh/sshd_config.d/90-steamos-bootstrap.conf"
+
 ARCH=""
 CHROMOTING_SUPPORTED=1
 STEP_CURRENT=0
@@ -34,6 +44,8 @@ DO_CHROMOTING=1
 DO_MCE=1
 
 SSH_KEYS=()
+SSH_DISABLE_PASSWORD_AUTH=0
+SSH_PASSWORD_AUTH_DISABLED=0
 WOL_IFACE=""
 WOL_INTERFACES=()
 WOL_NM_CONFIGURED=0
@@ -51,6 +63,7 @@ MCE_EXISTING_PORT=""
 MCE_EXISTING_ALLOW=""
 MCE_PORT_ACTION="keep"  # "keep", "set", "clear"
 MCE_ALLOW_ACTION="keep" # "keep", "set", "clear"
+MCE_RESOLVED_RELEASE_BASE=""
 
 TMP_WORK_DIR=""
 SUDO_KEEPALIVE_PID=""
@@ -64,6 +77,8 @@ reset_config() {
     DO_MCE=1
 
     SSH_KEYS=()
+    SSH_DISABLE_PASSWORD_AUTH=0
+    SSH_PASSWORD_AUTH_DISABLED=0
     WOL_IFACE=""
     WOL_INTERFACES=()
     WOL_NM_CONFIGURED=0
@@ -81,6 +96,7 @@ reset_config() {
     MCE_EXISTING_ALLOW=""
     MCE_PORT_ACTION="keep"
     MCE_ALLOW_ACTION="keep"
+    MCE_RESOLVED_RELEASE_BASE=""
 }
 
 log() {
@@ -298,6 +314,140 @@ preflight_post_wizard() {
     TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/steamos-bootstrap.XXXXXX")"
 }
 
+curl_https() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+        --max-time "$CURL_MAX_TIME" \
+        "$@"
+}
+
+compute_sha256() {
+    local file="$1"
+    local out=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum "$file" 2>/dev/null | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256 "$file" 2>/dev/null | awk '{print tolower($1)}')"
+    else
+        die "Missing SHA256 verification tool (sha256sum or shasum)."
+    fi
+    [[ "$out" =~ ^[0-9a-f]{64}$ ]] || die "Failed to compute SHA256 checksum for $file."
+    printf '%s' "$out"
+}
+
+verify_sha256() {
+    local file="$1"
+    local expected="${2,,}"
+    local label="$3"
+    expected="$(trim_whitespace "$expected")"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        die "Invalid expected SHA256 checksum for ${label}: '${expected}'"
+    fi
+    local actual
+    actual="$(compute_sha256 "$file")"
+    if [[ "$actual" != "$expected" ]]; then
+        die "SHA256 checksum mismatch for ${label}: expected ${expected}, got ${actual}"
+    fi
+}
+
+extract_sha256_from_manifest() {
+    local content="$1"
+    local asset_name="$2"
+    local line trimmed hash fname
+    local bsd_re='^SHA256[[:space:]]*\(([^)]+)\)[[:space:]]*=[[:space:]]*([0-9a-fA-F]{64})$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="$(trim_whitespace "$line")"
+        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+        if [[ "$trimmed" =~ ^([0-9a-fA-F]{64})$ ]]; then
+            printf '%s' "${BASH_REMATCH[1],,}"
+            return 0
+        elif [[ "$trimmed" =~ ^([0-9a-fA-F]{64})[[:space:]]+[*]?(.+)$ ]]; then
+            hash="${BASH_REMATCH[1],,}"
+            fname="$(trim_whitespace "${BASH_REMATCH[2]}")"
+            fname="${fname#\*}"
+            fname="${fname#./}"
+            if [[ -z "$asset_name" || "$fname" == "$asset_name" || "${fname##*/}" == "$asset_name" ]]; then
+                printf '%s' "$hash"
+                return 0
+            fi
+        elif [[ "$trimmed" =~ $bsd_re ]]; then
+            fname="$(trim_whitespace "${BASH_REMATCH[1]}")"
+            fname="${fname#./}"
+            hash="${BASH_REMATCH[2],,}"
+            if [[ -z "$asset_name" || "$fname" == "$asset_name" || "${fname##*/}" == "$asset_name" ]]; then
+                printf '%s' "$hash"
+                return 0
+            fi
+        fi
+    done <<< "$content"
+    return 0
+}
+
+verify_release_asset_sha256() {
+    local file="$1"
+    local asset_url="$2"
+    local release_base="$3"
+    local pinned_sha256="$4"
+    local label="$5"
+
+    if [[ -n "$pinned_sha256" ]]; then
+        verify_sha256 "$file" "$pinned_sha256" "$label"
+        log "Verified pinned SHA256 checksum for ${label}."
+        return 0
+    fi
+
+    local asset_name sha_content="" expected=""
+    asset_name="${asset_url##*/}"
+
+    sha_content="$(curl_https --max-time 30 --retry 2 "${asset_url}.sha256" 2>/dev/null || true)"
+    if [[ -n "$sha_content" ]]; then
+        expected="$(extract_sha256_from_manifest "$sha_content" "$asset_name")"
+        if [[ -n "$expected" ]]; then
+            verify_sha256 "$file" "$expected" "$label"
+            log "Verified SHA256 checksum for ${label} (.sha256)."
+            return 0
+        fi
+    fi
+
+    sha_content="$(curl_https --max-time 30 --retry 2 "${release_base}/SHA256SUMS" 2>/dev/null || true)"
+    if [[ -n "$sha_content" ]]; then
+        expected="$(extract_sha256_from_manifest "$sha_content" "$asset_name")"
+        if [[ -n "$expected" ]]; then
+            verify_sha256 "$file" "$expected" "$label"
+            log "Verified SHA256 checksum for ${label} (SHA256SUMS)."
+            return 0
+        fi
+    fi
+
+    warn "No published SHA256 checksum found for ${label}; proceeding with HTTPS-only verification."
+    return 0
+}
+
+verify_tarball_paths() {
+    local tarball="$1"
+    local listing=""
+    if ! listing="$(tar -tzf "$tarball" 2>/dev/null)"; then
+        die "Failed to inspect archive contents: $tarball"
+    fi
+    local entry
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        entry="${entry%$'\r'}"
+        [[ -z "$entry" ]] && continue
+        if [[ "$entry" == /* || "$entry" =~ (^|/)\.\.(/|$) ]]; then
+            die "Refusing to extract archive with unsafe path '$entry': $tarball"
+        fi
+    done <<< "$listing"
+}
+
+resolve_github_latest_tag() {
+    local repo="$1"
+    local effective_url=""
+    effective_url="$(curl_https --max-time 30 --retry 2 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+    if [[ "$effective_url" =~ /releases/tag/([^/?#]+)/?$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
 is_private_key_file() {
     grep -Eq -- '-----BEGIN .*PRIVATE KEY-----|PuTTY-User-Key-File-' "$1" 2>/dev/null
 }
@@ -350,6 +500,7 @@ prompt_ssh_config() {
         return 0
     fi
     DO_SSH=1
+    SSH_DISABLE_PASSWORD_AUTH=0
 
     if prompt_yes_no "Add SSH public key(s) to ~/.ssh/authorized_keys?" "n"; then
         local raw cand
@@ -392,6 +543,16 @@ prompt_ssh_config() {
                 fi
             fi
         done
+    fi
+
+    if [[ "${#SSH_KEYS[@]}" -gt 0 ]] || has_existing_ssh_authorized_keys; then
+        if prompt_yes_no "Disable SSH password authentication (key-only login)?" "n"; then
+            SSH_DISABLE_PASSWORD_AUTH=1
+            if [[ -r "$SSHD_CONFIG_FILE" ]] && ! sshd_supports_config_dropin 0; then
+                tty_printf '    %sNote: %s does not appear to include /etc/ssh/sshd_config.d/*.conf; hardening will be skipped safely.%s\n' \
+                    "$C_YELLOW" "$SSHD_CONFIG_FILE" "$C_RESET"
+            fi
+        fi
     fi
 }
 
@@ -529,6 +690,159 @@ prompt_chromoting_config() {
     done
 }
 
+is_valid_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    local IFS='.'
+    local -a octets
+    read -r -a octets <<< "$ip"
+    [[ "${#octets[@]}" -eq 4 ]] || return 1
+    local o
+    for o in "${octets[@]}"; do
+        [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+        (( 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+count_ipv6_side_groups() {
+    local side="$1"
+    local allow_v4_tail="$2"
+    if [[ -z "$side" ]]; then
+        printf '0'
+        return 0
+    fi
+    [[ "$side" != :* && "$side" != *: ]] || return 1
+    local IFS=':'
+    local -a segs
+    read -r -a segs <<< "$side"
+    local i last_idx=$((${#segs[@]} - 1)) count=0 seg
+    for (( i = 0; i <= last_idx; i++ )); do
+        seg="${segs[$i]}"
+        [[ -n "$seg" ]] || return 1
+        if [[ "$seg" == *.* ]]; then
+            [[ "$allow_v4_tail" -eq 1 && "$i" -eq "$last_idx" ]] || return 1
+            is_valid_ipv4 "$seg" || return 1
+            count=$((count + 2))
+        else
+            [[ "$seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+            count=$((count + 1))
+        fi
+    done
+    printf '%s' "$count"
+}
+
+is_valid_ipv6() {
+    local ip="$1"
+    [[ -n "$ip" && "$ip" == *:* ]] || return 1
+    [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]] || return 1
+    [[ "$ip" != *:::* ]] || return 1
+    [[ ! "$ip" =~ ^:[^:] && ! "$ip" =~ [^:]:$ ]] || return 1
+
+    if [[ "$ip" == *::* ]]; then
+        local left="${ip%%::*}"
+        local right="${ip#*::}"
+        [[ "$right" != *::* ]] || return 1
+        local left_allow_v4=0
+        [[ -z "$right" ]] && left_allow_v4=1
+        local lg rg
+        lg="$(count_ipv6_side_groups "$left" "$left_allow_v4")" || return 1
+        rg="$(count_ipv6_side_groups "$right" 1)" || return 1
+        (( lg + rg <= 7 )) || return 1
+        return 0
+    fi
+
+    local total
+    total="$(count_ipv6_side_groups "$ip" 1)" || return 1
+    (( total == 8 )) || return 1
+    return 0
+}
+
+is_valid_ip_or_cidr() {
+    local token="$1"
+    [[ -n "$token" ]] || return 1
+    [[ ! "$token" =~ [[:space:]\;\&\|\$\`\'\"\\] ]] || return 1
+
+    local addr="$token" prefix="" has_prefix=0
+    if [[ "$token" == */* ]]; then
+        addr="${token%%/*}"
+        prefix="${token#*/}"
+        [[ "$prefix" != */* ]] || return 1
+        has_prefix=1
+    fi
+
+    if is_valid_ipv4 "$addr"; then
+        if [[ "$has_prefix" -eq 1 ]]; then
+            [[ "$prefix" =~ ^(0|[1-9][0-9]?)$ ]] || return 1
+            (( 10#$prefix <= 32 )) || return 1
+        fi
+        return 0
+    elif is_valid_ipv6 "$addr"; then
+        if [[ "$has_prefix" -eq 1 ]]; then
+            [[ "$prefix" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+            (( 10#$prefix <= 128 )) || return 1
+        fi
+        return 0
+    fi
+    return 1
+}
+
+normalize_and_validate_mce_allow() {
+    local raw
+    raw="$(trim_whitespace "$1")"
+    [[ -n "$raw" && "$raw" != ,* && "$raw" != *, ]] || return 1
+
+    local IFS=','
+    local -a parts normalized=()
+    read -r -a parts <<< "$raw"
+    [[ "${#parts[@]}" -gt 0 ]] || return 1
+
+    local item
+    for item in "${parts[@]}"; do
+        item="$(trim_whitespace "$item")"
+        is_valid_ip_or_cidr "$item" || return 1
+        normalized+=("$item")
+    done
+
+    local joined=""
+    for item in "${normalized[@]}"; do
+        if [[ -z "$joined" ]]; then
+            joined="$item"
+        else
+            joined="${joined},${item}"
+        fi
+    done
+    printf '%s' "$joined"
+}
+
+detect_local_ipv4_subnets() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local line cidr dev seen="" out=""
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)[[:space:]]+dev[[:space:]]+([^[:space:]]+) ]]; then
+            cidr="${BASH_REMATCH[1]}"
+            dev="${BASH_REMATCH[2]}"
+        else
+            continue
+        fi
+        case "$dev" in
+            lo|docker*|br-*|veth*|virbr*|cni*|podman*|tailscale*|wg*|tun*|tap*)
+                continue
+                ;;
+        esac
+        is_valid_ip_or_cidr "$cidr" || continue
+        if [[ ",${seen}," != *",${cidr},"* ]]; then
+            seen="${seen},${cidr}"
+            if [[ -z "$out" ]]; then
+                out="$cidr"
+            else
+                out="${out},${cidr}"
+            fi
+        fi
+    done < <(ip -4 route show scope link proto kernel 2>/dev/null || true)
+    printf '%s' "$out"
+}
+
 prompt_mce_config() {
     tty_printf '\n%s[4/4] SteamOS-MCE (MCE Controller TCP Server)%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
     if ! prompt_yes_no "Install SteamOS-MCE (MCE Controller TCP server on port 5151)?" "y"; then
@@ -545,8 +859,53 @@ prompt_mce_config() {
             "${MCE_EXISTING_PORT:-5151}" "${MCE_EXISTING_ALLOW:-unrestricted}"
     fi
 
-    if prompt_yes_no "Customize SteamOS-MCE settings (port, IP allowlist, local binary)?" "n"; then
-        local port_in allow_in bin_in bin_norm go_in
+    tty_printf '  Note: SteamOS-MCE accepts unauthenticated TCP shutdown/hibernate commands.\n'
+    local detected_lan="" allow_prompt="" allow_in="" normalized_allow=""
+    detected_lan="$(detect_local_ipv4_subnets)"
+    if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+        allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW [${MCE_EXISTING_ALLOW}, or 'none' for unrestricted]: "
+    elif [[ -n "$detected_lan" ]]; then
+        allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW (comma-separated, 'none' for unrestricted) [${detected_lan}]: "
+    else
+        allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW (e.g. 192.168.1.0/24) [none (unrestricted)]: "
+    fi
+
+    while true; do
+        prompt_input allow_in "$allow_prompt"
+        allow_in="$(trim_whitespace "$allow_in")"
+        if [[ -z "$allow_in" ]]; then
+            if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+                MCE_ALLOW_ACTION="keep"
+                MCE_ALLOW=""
+            elif [[ -n "$detected_lan" ]]; then
+                MCE_ALLOW_ACTION="set"
+                MCE_ALLOW="$detected_lan"
+            else
+                MCE_ALLOW_ACTION="keep"
+                MCE_ALLOW=""
+                tty_printf '  %sWarning: SteamOS-MCE allowlist left unrestricted; any host on the network can send commands.%s\n' "$C_YELLOW" "$C_RESET"
+            fi
+            break
+        elif [[ "${allow_in,,}" == "none" ]] || [[ -n "$MCE_EXISTING_ALLOW" && "$allow_in" == "-" ]]; then
+            if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+                MCE_ALLOW_ACTION="clear"
+            else
+                MCE_ALLOW_ACTION="keep"
+            fi
+            MCE_ALLOW=""
+            tty_printf '  %sWarning: SteamOS-MCE allowlist left unrestricted; any host on the network can send commands.%s\n' "$C_YELLOW" "$C_RESET"
+            break
+        elif normalized_allow="$(normalize_and_validate_mce_allow "$allow_in")"; then
+            MCE_ALLOW_ACTION="set"
+            MCE_ALLOW="$normalized_allow"
+            break
+        else
+            tty_printf '  Invalid IP/CIDR allowlist. Enter comma-separated IPv4/IPv6 addresses or CIDRs (e.g. 192.168.1.0/24,10.0.0.5).\n'
+        fi
+    done
+
+    if prompt_yes_no "Customize advanced SteamOS-MCE settings (port, local binary, Go version)?" "n"; then
+        local port_in bin_in bin_norm go_in
         local port_prompt="  Listen port [${MCE_EXISTING_PORT:-5151}]: "
         while true; do
             prompt_input port_in "$port_prompt"
@@ -569,34 +928,6 @@ prompt_mce_config() {
                 break
             else
                 tty_printf '  Invalid port: must be an integer between 1 and 65535.\n'
-            fi
-        done
-
-        local allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW (e.g. 192.168.1.0/24) [none]: "
-        if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
-            allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW [${MCE_EXISTING_ALLOW}, or 'none' to clear]: "
-        fi
-        while true; do
-            prompt_input allow_in "$allow_prompt"
-            allow_in="$(trim_whitespace "$allow_in")"
-            if [[ "$allow_in" == *$'\n'* ]]; then
-                tty_printf '  Value must not contain newlines.\n'
-            elif [[ -z "$allow_in" ]]; then
-                MCE_ALLOW_ACTION="keep"
-                MCE_ALLOW=""
-                break
-            elif [[ "${allow_in,,}" == "none" ]] || [[ -n "$MCE_EXISTING_ALLOW" && "$allow_in" == "-" ]]; then
-                if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
-                    MCE_ALLOW_ACTION="clear"
-                else
-                    MCE_ALLOW_ACTION="keep"
-                fi
-                MCE_ALLOW=""
-                break
-            else
-                MCE_ALLOW_ACTION="set"
-                MCE_ALLOW="$allow_in"
-                break
             fi
         done
 
@@ -642,11 +973,16 @@ print_selected_plan() {
     tty_printf '\n%s=== Selected Configuration ===%s\n' "${C_BOLD}${C_GREEN}" "$C_RESET"
 
     if [[ "$DO_SSH" -eq 1 ]]; then
+        local ssh_desc=""
         if [[ "${#SSH_KEYS[@]}" -gt 0 ]]; then
-            tty_printf '  OpenSSH            : Enable (%d key entry/entries)\n' "${#SSH_KEYS[@]}"
+            ssh_desc="Enable (${#SSH_KEYS[@]} key entry/entries)"
         else
-            tty_printf '  OpenSSH            : Enable (no extra keys)\n'
+            ssh_desc="Enable (no extra keys)"
         fi
+        if [[ "$SSH_DISABLE_PASSWORD_AUTH" -eq 1 ]]; then
+            ssh_desc="${ssh_desc}, key-only login"
+        fi
+        tty_printf '  OpenSSH            : %s\n' "$ssh_desc"
     else
         tty_printf '  OpenSSH            : Skip\n'
     fi
@@ -691,7 +1027,7 @@ print_selected_plan() {
         if [[ -n "$planned_allow" ]]; then
             mce_details="${mce_details}, allow ${planned_allow}"
         else
-            mce_details="${mce_details}, allowlist unrestricted"
+            mce_details="${mce_details}, allowlist unrestricted (WARNING: any host on the network can trigger shutdown/hibernate)"
         fi
         if [[ -n "$MCE_BIN" ]]; then
             mce_details="${mce_details}, local binary ${MCE_BIN}"
@@ -860,11 +1196,98 @@ install_ssh_keys() {
     log "Added $added SSH public key(s) to $auth_file."
 }
 
+has_existing_ssh_authorized_keys() {
+    local auth_file="$HOME/.ssh/authorized_keys"
+    [[ -f "$auth_file" && -r "$auth_file" ]] || return 1
+    grep -Eq '^[[:space:]]*[^#[:space:]]' "$auth_file" 2>/dev/null
+}
+
+sshd_supports_config_dropin() {
+    local use_sudo="${1:-0}"
+    local content=""
+    if [[ -r "$SSHD_CONFIG_FILE" ]]; then
+        content="$(cat "$SSHD_CONFIG_FILE" 2>/dev/null || true)"
+    elif [[ "$use_sudo" -eq 1 ]]; then
+        content="$(sudo cat "$SSHD_CONFIG_FILE" 2>/dev/null || true)"
+    else
+        return 1
+    fi
+    grep -Eq '^[[:space:]]*Include[[:space:]]+(/etc/ssh/)?sshd_config\.d/\*(\.conf)?([[:space:]]|$)' <<< "$content"
+}
+
+find_sshd_bin() {
+    local candidate=""
+    if candidate="$(command -v sshd 2>/dev/null)" && [[ -n "$candidate" ]]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    for candidate in /usr/sbin/sshd /usr/bin/sshd; do
+        if [[ -x "$candidate" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+}
+
+configure_ssh_hardening() {
+    if [[ "$SSH_DISABLE_PASSWORD_AUTH" -ne 1 ]]; then
+        return 0
+    fi
+
+    if ! has_existing_ssh_authorized_keys; then
+        warn "Skipping SSH password-auth hardening: no authorized keys found in $HOME/.ssh/authorized_keys."
+        return 0
+    fi
+
+    if ! sshd_supports_config_dropin 1; then
+        warn "Skipping SSH password-auth hardening: $SSHD_CONFIG_FILE does not include /etc/ssh/sshd_config.d/*.conf."
+        return 0
+    fi
+
+    local backup_file="$TMP_WORK_DIR/sshd-dropin.bak"
+    local had_existing=0
+    if sudo test -f "$SSHD_DROPIN_FILE" 2>/dev/null; then
+        if sudo cat "$SSHD_DROPIN_FILE" > "$backup_file" 2>/dev/null; then
+            had_existing=1
+        fi
+    fi
+
+    local tmp_sshd="$TMP_WORK_DIR/90-steamos-bootstrap.conf"
+    cat > "$tmp_sshd" <<'EOF'
+# Managed by steamos-bootstrap
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+
+    sudo install -d -m 0755 "$(dirname "$SSHD_DROPIN_FILE")"
+    sudo install -m 0644 "$tmp_sshd" "$SSHD_DROPIN_FILE"
+
+    local sshd_bin=""
+    sshd_bin="$(find_sshd_bin || true)"
+    if [[ -n "$sshd_bin" ]]; then
+        if ! sudo "$sshd_bin" -t 2>/dev/null; then
+            if [[ "$had_existing" -eq 1 && -f "$backup_file" ]]; then
+                sudo install -m 0644 "$backup_file" "$SSHD_DROPIN_FILE" || true
+            else
+                sudo rm -f "$SSHD_DROPIN_FILE" || true
+            fi
+            die "sshd configuration check failed after writing $SSHD_DROPIN_FILE; rolled back change."
+        fi
+    fi
+
+    SSH_PASSWORD_AUTH_DISABLED=1
+    log "Configured SSH key-only authentication in $SSHD_DROPIN_FILE."
+}
+
 enable_ssh() {
     next_step "Enabling SSH..."
     detect_ssh_unit
-    sudo systemctl enable --now "$SSH_UNIT"
     install_ssh_keys
+    configure_ssh_hardening
+    sudo systemctl enable --now "$SSH_UNIT"
+    if [[ "$SSH_PASSWORD_AUTH_DISABLED" -eq 1 ]]; then
+        sudo systemctl reload-or-restart "$SSH_UNIT"
+    fi
 
     if ! systemctl is-active --quiet "$SSH_UNIT"; then
         die "SSH service ($SSH_UNIT) failed to reach active state."
@@ -1002,7 +1425,17 @@ install_chromoting() {
     local tarball="$TMP_WORK_DIR/steamos-chromoting.tar.gz"
     local extract_dir="$TMP_WORK_DIR/chromoting"
 
-    curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" "$CHROMOTING_TARBALL_URL"
+    local release_base="https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download"
+    local tarball_url="$CHROMOTING_TARBALL_URL"
+    if [[ -n "$CHROMOTING_VERSION" ]]; then
+        [[ "$CHROMOTING_VERSION" =~ ^[a-zA-Z0-9._+-]+$ ]] || die "Invalid CHROMOTING_VERSION tag: '$CHROMOTING_VERSION'"
+        release_base="https://github.com/georgesak/SteamOS-Chromoting/releases/download/${CHROMOTING_VERSION}"
+        tarball_url="${release_base}/steamos-chromoting-linux-x86_64.tar.gz"
+    fi
+
+    curl_https --retry 3 --retry-delay 2 -o "$tarball" "$tarball_url"
+    verify_release_asset_sha256 "$tarball" "$tarball_url" "$release_base" "$CHROMOTING_SHA256" "SteamOS-Chromoting"
+    verify_tarball_paths "$tarball"
     mkdir -p "$extract_dir"
     tar -xzf "$tarball" -C "$extract_dir"
 
@@ -1028,14 +1461,25 @@ install_chromoting() {
         local parsed_code
         parsed_code="$(extract_crd_code_from_input "$CRD_CODE")"
         local setup_args=("--code=$parsed_code")
-        if [[ -n "$CRD_PIN" ]]; then
-            setup_args+=("--pin=$CRD_PIN")
-        fi
         if [[ -n "$CRD_NAME" ]]; then
             setup_args+=("--name=$CRD_NAME")
         fi
         log "Registering host with Chrome Remote Desktop..."
-        "$crd_bin" setup "${setup_args[@]}"
+        if [[ -n "$CRD_PIN" ]]; then
+            local setup_help=""
+            setup_help="$("$crd_bin" setup --help 2>&1 || true)"
+            if grep -q -- '--pin-stdin' <<< "$setup_help"; then
+                setup_args+=("--pin-stdin")
+                "$crd_bin" setup "${setup_args[@]}" <<< "$CRD_PIN"
+            else
+                setup_args+=("--pin=$CRD_PIN")
+                "$crd_bin" setup "${setup_args[@]}"
+            fi
+        else
+            "$crd_bin" setup "${setup_args[@]}"
+        fi
+        CRD_PIN=""
+        CRD_CODE=""
     elif has_crd_host_config; then
         log "Existing Chrome Remote Desktop registration detected; restarting services..."
         "$crd_bin" restart
@@ -1079,7 +1523,7 @@ resolve_go_version() {
     fi
 
     local detected=""
-    detected="$(curl -fsSL --retry 2 "$GO_VERSION_URL" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+    detected="$(curl_https --max-time 30 --retry 2 "$GO_VERSION_URL" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
     if [[ "$detected" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
         printf '%s' "$detected"
     else
@@ -1101,16 +1545,18 @@ acquire_mce_binary() {
     fi
 
     # Tier 2: prebuilt GitHub Release binary (if available)
+    local release_base="${MCE_RESOLVED_RELEASE_BASE:-$MCE_RELEASE_BASE_URL}"
     local release_urls=()
     if [[ -n "$GO_ARCH" ]]; then
         release_urls=(
-            "${MCE_RELEASE_BASE_URL}/steamos-mce-linux-${GO_ARCH}"
-            "${MCE_RELEASE_BASE_URL}/steamos-mce"
+            "${release_base}/steamos-mce-linux-${GO_ARCH}"
+            "${release_base}/steamos-mce"
         )
     fi
     local url dl_tmp="$TMP_WORK_DIR/steamos-mce.dl"
     for url in "${release_urls[@]}"; do
-        if curl -fsSL --retry 2 -o "$dl_tmp" "$url" 2>/dev/null && is_elf_binary "$dl_tmp"; then
+        if curl_https --retry 2 -o "$dl_tmp" "$url" 2>/dev/null && is_elf_binary "$dl_tmp"; then
+            verify_release_asset_sha256 "$dl_tmp" "$url" "$release_base" "$MCE_BIN_SHA256" "SteamOS-MCE binary"
             log "Downloaded prebuilt steamos-mce release binary."
             mv -f "$dl_tmp" "$dest_bin"
             chmod +x "$dest_bin"
@@ -1133,11 +1579,27 @@ acquire_mce_binary() {
 
     # Tier 4: ephemeral Go toolchain in TMP_WORK_DIR (deleted on exit)
     local go_ver go_url go_tar="$TMP_WORK_DIR/go.tar.gz" go_root="$TMP_WORK_DIR/go-toolchain"
+    local go_sha_content="" go_sha256=""
     go_ver="$(resolve_go_version)"
     go_url="https://go.dev/dl/${go_ver}.linux-${GO_ARCH}.tar.gz"
 
     log "No prebuilt SteamOS-MCE release binary found; downloading ephemeral Go (${go_ver}) into /tmp..."
-    curl -fsSL --retry 3 --retry-delay 2 -o "$go_tar" "$go_url"
+    curl_https --retry 3 --retry-delay 2 -o "$go_tar" "$go_url"
+
+    go_sha_content="$(curl_https --max-time 30 --retry 2 "${go_url}.sha256" 2>/dev/null || true)"
+    if [[ -z "$go_sha_content" ]]; then
+        go_sha_content="$(curl_https --max-time 30 --retry 2 "https://dl.google.com/go/${go_ver}.linux-${GO_ARCH}.tar.gz.sha256" 2>/dev/null || true)"
+    fi
+    if [[ -n "$go_sha_content" ]]; then
+        go_sha256="$(extract_sha256_from_manifest "$go_sha_content" "${go_ver}.linux-${GO_ARCH}.tar.gz")"
+    fi
+    if [[ -z "$go_sha256" ]]; then
+        die "Could not retrieve official SHA256 checksum for Go (${go_ver})."
+    fi
+    verify_sha256 "$go_tar" "$go_sha256" "Go ${go_ver}"
+    log "Verified SHA256 checksum for Go (${go_ver})."
+
+    verify_tarball_paths "$go_tar"
     mkdir -p "$go_root" "$TMP_WORK_DIR/go-cache" "$TMP_WORK_DIR/gopath"
     tar -xzf "$go_tar" -C "$go_root"
     rm -f "$go_tar"
@@ -1209,6 +1671,11 @@ configure_mce_env() {
     fi
 
     if [[ "$MCE_ALLOW_ACTION" == "set" && -n "$MCE_ALLOW" ]]; then
+        local validated_allow=""
+        if ! validated_allow="$(normalize_and_validate_mce_allow "$MCE_ALLOW")"; then
+            die "Invalid STEAMOS_MCE_ALLOW value: $MCE_ALLOW"
+        fi
+        MCE_ALLOW="$validated_allow"
         printf 'STEAMOS_MCE_ALLOW=%s\n' "$MCE_ALLOW" >> "$tmp_env"
     fi
     if [[ "$MCE_PORT_ACTION" == "set" && -n "$MCE_PORT" ]]; then
@@ -1225,7 +1692,30 @@ install_mce() {
     local tarball="$TMP_WORK_DIR/steamos-mce.tar.gz"
     local extract_dir="$TMP_WORK_DIR/mce-src"
 
-    curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" "$MCE_REPO_TARBALL_URL"
+    local mce_tag="" repo_url=""
+    if [[ -n "$MCE_VERSION" ]]; then
+        [[ "$MCE_VERSION" =~ ^[a-zA-Z0-9._+-]+$ ]] || die "Invalid MCE_VERSION tag: '$MCE_VERSION'"
+        mce_tag="$MCE_VERSION"
+    else
+        mce_tag="$(resolve_github_latest_tag "georgesak/SteamOS-MCE")"
+    fi
+
+    if [[ -n "$mce_tag" ]]; then
+        repo_url="https://github.com/georgesak/SteamOS-MCE/archive/refs/tags/${mce_tag}.tar.gz"
+        MCE_RESOLVED_RELEASE_BASE="https://github.com/georgesak/SteamOS-MCE/releases/download/${mce_tag}"
+        log "Resolved SteamOS-MCE release tag: ${mce_tag}"
+    else
+        repo_url="$MCE_REPO_TARBALL_URL"
+        MCE_RESOLVED_RELEASE_BASE="$MCE_RELEASE_BASE_URL"
+        warn "No tagged release found for SteamOS-MCE; falling back to 'main' branch archive."
+    fi
+
+    curl_https --retry 3 --retry-delay 2 -o "$tarball" "$repo_url"
+    if [[ -n "$MCE_REPO_SHA256" ]]; then
+        verify_sha256 "$tarball" "$MCE_REPO_SHA256" "SteamOS-MCE source archive"
+        log "Verified pinned SHA256 checksum for SteamOS-MCE source archive."
+    fi
+    verify_tarball_paths "$tarball"
     mkdir -p "$extract_dir"
     tar -xzf "$tarball" -C "$extract_dir"
 
@@ -1267,6 +1757,9 @@ print_summary() {
     if [[ "$DO_SSH" -eq 1 ]]; then
         printf '\n[SSH]\n'
         printf '  Service   : %s (enabled & active)\n' "$SSH_UNIT"
+        if [[ "$SSH_PASSWORD_AUTH_DISABLED" -eq 1 ]]; then
+            printf '  Auth      : Public key only (%s)\n' "$SSHD_DROPIN_FILE"
+        fi
         if [[ -n "$ips" ]]; then
             local first_ip="${ips%% *}"
             printf '  Connect   : ssh %s@%s\n' "$USER" "$first_ip"
@@ -1330,6 +1823,9 @@ print_summary() {
         printf '  Service   : steamos-mce.service (enabled & active on port %s)\n' "$port_display"
         if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
             printf '  Allowlist : %s\n' "$MCE_EXISTING_ALLOW"
+        else
+            printf '  Allowlist : Unrestricted (WARNING: any host on the network can trigger shutdown/hibernate)\n'
+            printf '              Restrict in %s (STEAMOS_MCE_ALLOW=192.168.1.0/24) then restart service.\n' "$MCE_ENV_FILE"
         fi
         printf '  Logs      : journalctl -u steamos-mce.service -f\n'
     fi
