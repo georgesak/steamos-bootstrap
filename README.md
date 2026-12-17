@@ -28,16 +28,16 @@ chmod +x bootstrap.sh
 
 ## Interactive Setup
 
-`bootstrap.sh` runs as a guided interactive wizard (interactive-only; `-h` / `--help` prints usage). It reads directly from `/dev/tty`, so piping via `curl -fsSL ... | bash` works cleanly without extra flags.
+`bootstrap.sh` runs as a guided interactive wizard (`-n` / `--dry-run` previews planned actions without modifying the system; `-h` / `--help` prints usage). It reads directly from `/dev/tty`, so piping via `curl -fsSL ... | bash` (or `curl -fsSL ... | bash -s -- --dry-run`) works cleanly.
 
 Every prompt provides a sensible default shown in `[brackets]` — pressing `Enter` through the prompts performs a standard full setup:
 
 1. **OpenSSH Server:** Enable `sshd` (`[Y/n]`), optionally add one or more SSH public keys or `.pub` file paths to `~/.ssh/authorized_keys` (`[y/N]`), and—when authorized keys are configured or present—optionally disable password authentication for key-only login (`/etc/ssh/sshd_config.d/90-steamos-bootstrap.conf`, verified via `sshd -t`).
 2. **Wake-on-LAN:** Enable Magic Packet Wake-on-LAN (`[Y/n]`), choosing all physical wired NICs (recommended), a specific detected NIC, or a manually entered interface name.
-3. **SteamOS-Chromoting:** Install Chrome Remote Desktop (`[Y/n]`, automatically skipped on non-`x86_64` hosts) and choose how to pair: launch the GUI pairing wizard after install, enter a headless auth code and 6+ digit PIN immediately, or skip pairing for later.
+3. **SteamOS-Chromoting:** Install Chrome Remote Desktop (`[Y/n]`, automatically skipped on non-`x86_64` hosts) and choose how to pair: launch the GUI pairing wizard after install (warns immediately if no graphical session is active), pair via headless auth code and 6+ digit PIN (supports pasting the auth code right after install so short-lived OAuth codes don't expire, with automatic retry on failure), or skip pairing for later.
 4. **SteamOS-MCE:** Install the MCE Controller TCP server (`[Y/n]`), prompting for `STEAMOS_MCE_ALLOW` client IP/CIDR allowlisting (validated IPv4/IPv6 addresses or CIDRs; defaults to detected local LAN IPv4 subnets when found, and warns clearly if left unrestricted), plus an optional advanced customization prompt (`[y/N]`) for listen port (default `5151`), a local precompiled `steamos-mce` binary path, or a Go toolchain version override.
 
-Before making any changes, the wizard displays a summary of your selections and lets you **Proceed**, **Reconfigure**, or **Quit**.
+Before making any changes, the wizard displays a summary of your selections and lets you **Proceed**, **Reconfigure** (choose section `1`–`4`, `All`, or `Back` without losing unrelated choices), or **Quit**.
 
 ## How `SteamOS-MCE` Is Installed on Immutable SteamOS
 
@@ -60,7 +60,7 @@ Before making any changes, the wizard displays a summary of your selections and 
 
 - **SSH:** Connect via `ssh deck@<steamos-ip>`. If you enabled key-only login, `/etc/ssh/sshd_config.d/90-steamos-bootstrap.conf` disables password and keyboard-interactive authentication after checking `sshd_config` includes drop-ins and validating with `sshd -t`.
 - **Wake-on-LAN:** Writes `/etc/NetworkManager/conf.d/90-steamos-wol.conf`, updates existing NetworkManager Ethernet profiles (`802-3-ethernet.wake-on-lan=magic`), and installs `/etc/udev/rules.d/90-steamos-wol.rules` when `ethtool` is available. The summary prints detected wired interface MAC addresses. Make sure **Wake-on-LAN** / **Power On by PCI-E** is enabled and **ErP** is disabled in your BIOS/UEFI.
-- **Chrome Remote Desktop:** If you chose to skip pairing during interactive setup, pair anytime via the **SteamOS Chromoting** entry in the KDE Application Launcher (`steamos-crd gui install-wizard`) or by running:
+- **Chrome Remote Desktop:** If you chose to skip pairing during interactive setup, pair anytime via the **SteamOS Chromoting** entry in the KDE Application Launcher (`~/.local/share/steamos-chromoting/bin/steamos-crd gui install-wizard`) or by running:
   ```bash
   ~/.local/share/steamos-chromoting/bin/steamos-crd setup --code="<AUTH_CODE>" --pin="<6_DIGIT_PIN>"
   ```

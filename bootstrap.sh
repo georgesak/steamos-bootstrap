@@ -29,7 +29,10 @@ OS_RELEASE_FILE="/etc/os-release"
 SYS_CLASS_NET="/sys/class/net"
 MIN_WORKDIR_KB_DEFAULT=131072
 MIN_WORKDIR_KB_GO=524288
+CRD_BIN_DISPLAY="~/.local/share/steamos-chromoting/bin/steamos-crd"
 
+DRY_RUN=0
+HOST_NAME=""
 ARCH=""
 CHROMOTING_SUPPORTED=1
 STEP_CURRENT=0
@@ -61,7 +64,7 @@ WOL_UDEV_CONFIGURED=0
 CRD_CODE=""
 CRD_PIN=""
 CRD_NAME=""
-CRD_GUI_MODE="" # "", "always", "never"
+CRD_PAIR_MODE="none" # "none", "gui", "headless"
 
 MCE_BIN=""
 MCE_ALLOW=""
@@ -78,24 +81,31 @@ SUDO_KEEPALIVE_PID=""
 SSH_UNIT="sshd.service"
 GO_ARCH=""
 
-reset_config() {
+reset_ssh_config() {
     DO_SSH=1
-    DO_WOL=1
-    DO_CHROMOTING=1
-    DO_MCE=1
-
     SSH_KEYS=()
     SSH_DISABLE_PASSWORD_AUTH=0
     SSH_PASSWORD_AUTH_DISABLED=0
+}
+
+reset_wol_config() {
+    DO_WOL=1
     WOL_IFACE=""
     WOL_INTERFACES=()
     WOL_NM_CONFIGURED=0
     WOL_UDEV_CONFIGURED=0
+}
+
+reset_chromoting_config() {
+    DO_CHROMOTING=1
     CRD_CODE=""
     CRD_PIN=""
     CRD_NAME=""
-    CRD_GUI_MODE=""
+    CRD_PAIR_MODE="none"
+}
 
+reset_mce_config() {
+    DO_MCE=1
     MCE_BIN=""
     MCE_ALLOW=""
     MCE_PORT=""
@@ -105,6 +115,13 @@ reset_config() {
     MCE_PORT_ACTION="keep"
     MCE_ALLOW_ACTION="keep"
     MCE_RESOLVED_RELEASE_BASE=""
+}
+
+reset_config() {
+    reset_ssh_config
+    reset_wol_config
+    reset_chromoting_config
+    reset_mce_config
     CURRENT_STEP_NAME=""
     COMPLETED_STEPS=()
 }
@@ -197,7 +214,7 @@ dump_unit_failure_logs() {
 
 usage() {
     cat <<'EOF'
-Usage: bootstrap.sh [-h|--help]
+Usage: bootstrap.sh [-n|--dry-run] [-h|--help]
 
 Interactive bootstrap wizard for a fresh SteamOS installation. Guides you
 through enabling OpenSSH and Wake-on-LAN and installing SteamOS-Chromoting
@@ -205,10 +222,12 @@ and SteamOS-MCE without touching /usr or disabling steamos-readonly.
 
 Run directly or pipe via curl:
   curl -fsSL https://raw.githubusercontent.com/georgesak/steamos-bootstrap/main/bootstrap.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/georgesak/steamos-bootstrap/main/bootstrap.sh | bash -s -- --dry-run
   ./bootstrap.sh
 
 Options:
-  -h, --help    Show this help message and exit
+  -n, --dry-run   Run the wizard and print planned actions without making changes
+  -h, --help      Show this help message and exit
 EOF
 }
 
@@ -234,7 +253,9 @@ init_colors() {
 }
 
 tty_printf() {
-    printf "$@" >/dev/tty
+    local fmt="$1"
+    shift
+    printf -- "$fmt" "$@" >/dev/tty
 }
 
 trim_whitespace() {
@@ -320,14 +341,21 @@ prompt_yes_no() {
 }
 
 parse_args() {
-    if [[ $# -eq 0 ]]; then
-        return 0
-    fi
-    if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
-        usage
-        exit 0
-    fi
-    die "This script is interactive and does not accept CLI options (got: $1). Run without arguments, or use --help."
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--dry-run)
+                DRY_RUN=1
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Unknown option: $1. Supported options: -n/--dry-run, -h/--help."
+                ;;
+        esac
+        shift
+    done
 }
 
 check_steamos_os() {
@@ -354,6 +382,7 @@ preflight_early() {
     fi
 
     CURRENT_USER="$(id -un)"
+    HOST_NAME="$(uname -n)"
 
     if ! has_tty; then
         die "Interactive terminal (/dev/tty) required. Run this script in Konsole or an interactive SSH session."
@@ -460,6 +489,17 @@ curl_https() {
         --connect-timeout "$CURL_CONNECT_TIMEOUT" \
         --max-time "$CURL_MAX_TIME" \
         "$@"
+}
+
+curl_download() {
+    if has_tty && [[ -z "${NO_PROGRESS:-}" ]]; then
+        curl -fL --progress-bar --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+            --max-time "$CURL_MAX_TIME" \
+            "$@"
+    else
+        curl_https "$@"
+    fi
 }
 
 compute_sha256() {
@@ -659,11 +699,11 @@ prompt_ssh_config() {
                     continue
                 fi
                 if is_private_key_file "$cand"; then
-                    tty_printf "    Refused: '%s' appears to be a private key. Provide a public key (.pub) instead.\n" "$cand"
+                    tty_printf "    %sRefused: '%s' appears to be a private key. Provide a public key (.pub) instead.%s\n" "$C_YELLOW" "$cand" "$C_RESET"
                     continue
                 fi
                 if command -v ssh-keygen >/dev/null 2>&1 && ! ssh-keygen -l -f "$cand" >/dev/null 2>&1; then
-                    tty_printf "    Warning: '%s' does not appear to contain valid SSH public key(s).\n" "$cand"
+                    tty_printf "    %sWarning: '%s' does not appear to contain valid SSH public key(s).%s\n" "$C_YELLOW" "$cand" "$C_RESET"
                     if ! prompt_yes_no "    Add it anyway?" "n"; then
                         continue
                     fi
@@ -671,14 +711,14 @@ prompt_ssh_config() {
                 SSH_KEYS+=("file:$cand")
                 tty_printf '    Added key file: %s\n' "$cand"
             elif is_private_key_string "$raw"; then
-                tty_printf '    Refused: Input appears to be a private key. Provide a public key instead.\n'
+                tty_printf '    %sRefused: Input appears to be a private key. Provide a public key instead.%s\n' "$C_YELLOW" "$C_RESET"
             elif is_valid_ssh_pubkey_string "$raw"; then
                 SSH_KEYS+=("key:$raw")
                 tty_printf '    Added SSH public key.\n'
             elif [[ ( "$cand" == */* || "$cand" == *.pub ) && ! "$raw" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-) ]]; then
                 tty_printf '    File not found: %s\n' "$cand"
             else
-                tty_printf '    Warning: Input does not look like a standard SSH public key.\n'
+                tty_printf '    %sWarning: Input does not look like a standard SSH public key.%s\n' "$C_YELLOW" "$C_RESET"
                 if prompt_yes_no "    Add it anyway?" "n"; then
                     SSH_KEYS+=("key:$raw")
                 fi
@@ -765,17 +805,22 @@ prompt_chromoting_config() {
 
     if has_crd_host_config; then
         tty_printf '  Existing Chrome Remote Desktop registration detected; will upgrade and restart services.\n'
-        CRD_GUI_MODE="never"
+        CRD_PAIR_MODE="none"
         return 0
     fi
 
-    local default_choice="3"
+    local has_gui=0 default_choice="3"
     if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        has_gui=1
         default_choice="1"
     fi
 
     tty_printf '  How would you like to pair Chrome Remote Desktop?\n'
-    tty_printf '    1) Launch GUI pairing wizard after install\n'
+    if [[ "$has_gui" -eq 1 ]]; then
+        tty_printf '    1) Launch GUI pairing wizard after install\n'
+    else
+        tty_printf '    1) Launch GUI pairing wizard after install (requires Desktop Mode / GUI session)\n'
+    fi
     tty_printf '    2) Pair now via headless auth code (https://remotedesktop.google.com/headless)\n'
     tty_printf '    3) Skip pairing for now (install only)\n'
 
@@ -787,21 +832,20 @@ prompt_chromoting_config() {
 
         case "$choice" in
             1)
-                CRD_GUI_MODE="always"
+                if [[ "$has_gui" -eq 0 ]]; then
+                    tty_printf '  %sWarning: No active graphical session (DISPLAY/WAYLAND_DISPLAY) detected; GUI wizard cannot launch over headless SSH.%s\n' "$C_YELLOW" "$C_RESET"
+                    if ! prompt_yes_no "  Keep option 1 anyway?" "n"; then
+                        continue
+                    fi
+                fi
+                CRD_PAIR_MODE="gui"
+                CRD_CODE=""
+                CRD_PIN=""
+                CRD_NAME=""
                 break
                 ;;
             2)
-                CRD_GUI_MODE="never"
-                while true; do
-                    prompt_input raw_code "  Auth code (or full headless command snippet): "
-                    raw_code="$(trim_whitespace "$raw_code")"
-                    extracted="$(extract_crd_code_from_input "$raw_code")"
-                    if [[ -n "$extracted" ]]; then
-                        CRD_CODE="$raw_code"
-                        break
-                    fi
-                    tty_printf '  Auth code cannot be empty.\n'
-                done
+                CRD_PAIR_MODE="headless"
                 while true; do
                     prompt_secret pin1 "  6+ digit numeric PIN: "
                     if [[ ! "$pin1" =~ ^[0-9]{6,}$ ]]; then
@@ -816,12 +860,32 @@ prompt_chromoting_config() {
                     CRD_PIN="$pin1"
                     break
                 done
-                prompt_input CRD_NAME "  Display name [$(uname -n)]: "
+                local default_crd_name="${HOST_NAME:-$(uname -n)}"
+                prompt_input CRD_NAME "  Display name [${default_crd_name}]: "
                 CRD_NAME="$(trim_whitespace "$CRD_NAME")"
+
+                tty_printf '  %sNote: Google headless OAuth codes expire within a few minutes.%s\n' "$C_DIM" "$C_RESET"
+                while true; do
+                    prompt_input raw_code "  Auth code or headless command (Enter to paste right after install, recommended): "
+                    raw_code="$(trim_whitespace "$raw_code")"
+                    if [[ -z "$raw_code" ]]; then
+                        CRD_CODE=""
+                        break
+                    fi
+                    extracted="$(extract_crd_code_from_input "$raw_code")"
+                    if [[ -n "$extracted" ]]; then
+                        CRD_CODE="$extracted"
+                        break
+                    fi
+                    tty_printf '  Invalid auth code. Paste the OAuth code or full headless command, or press Enter to paste after install.\n'
+                done
                 break
                 ;;
             3)
-                CRD_GUI_MODE="never"
+                CRD_PAIR_MODE="none"
+                CRD_CODE=""
+                CRD_PIN=""
+                CRD_NAME=""
                 break
                 ;;
             *)
@@ -1199,9 +1263,14 @@ print_selected_plan() {
     if [[ "$DO_CHROMOTING" -eq 1 ]]; then
         if has_crd_host_config; then
             tty_printf '  SteamOS-Chromoting : Upgrade & restart existing host\n'
-        elif [[ -n "$CRD_CODE" ]]; then
-            tty_printf '  SteamOS-Chromoting : Install & pair via auth code (PIN: ******, name: %s)\n' "${CRD_NAME:-$(uname -n)}"
-        elif [[ "$CRD_GUI_MODE" == "always" ]]; then
+        elif [[ "$CRD_PAIR_MODE" == "headless" || -n "$CRD_CODE" ]]; then
+            local display_name="${CRD_NAME:-${HOST_NAME:-$(uname -n)}}"
+            if [[ -n "$CRD_CODE" ]]; then
+                tty_printf '  SteamOS-Chromoting : Install & pair via auth code (PIN: ******, name: %s)\n' "$display_name"
+            else
+                tty_printf '  SteamOS-Chromoting : Install & pair via headless auth code (code prompted after install, PIN: ******, name: %s)\n' "$display_name"
+            fi
+        elif [[ "$CRD_PAIR_MODE" == "gui" ]]; then
             tty_printf '  SteamOS-Chromoting : Install & launch GUI pairing wizard\n'
         else
             tty_printf '  SteamOS-Chromoting : Install only (pair later)\n'
@@ -1240,29 +1309,89 @@ print_selected_plan() {
     tty_printf '\n'
 }
 
+reconfigure_wizard_section() {
+    tty_printf '\n  Reconfigure which section?\n'
+    tty_printf '    1) OpenSSH Server\n'
+    tty_printf '    2) Wake-on-LAN\n'
+    tty_printf '    3) SteamOS-Chromoting\n'
+    tty_printf '    4) SteamOS-MCE\n'
+    tty_printf '    A) All sections (reset all)\n'
+    tty_printf '    B) Back to summary\n'
+
+    local sec=""
+    while true; do
+        prompt_input sec "  Section [A]: "
+        sec="$(trim_whitespace "$sec")"
+        case "${sec,,}" in
+            1|ssh)
+                reset_ssh_config
+                prompt_ssh_config
+                return 0
+                ;;
+            2|wol)
+                reset_wol_config
+                prompt_wol_config
+                return 0
+                ;;
+            3|chromoting|crd)
+                reset_chromoting_config
+                prompt_chromoting_config
+                return 0
+                ;;
+            4|mce)
+                reset_mce_config
+                prompt_mce_config
+                return 0
+                ;;
+            ""|a|all)
+                reset_config
+                prompt_ssh_config
+                prompt_wol_config
+                prompt_chromoting_config
+                prompt_mce_config
+                return 0
+                ;;
+            b|back)
+                return 0
+                ;;
+            *)
+                tty_printf '  Please choose 1, 2, 3, 4, A, or B.\n'
+                ;;
+        esac
+    done
+}
+
 run_interactive_wizard() {
-    local host_name
-    host_name="$(uname -n)"
+    local host_name="${HOST_NAME:-$(uname -n)}"
     local action=""
 
+    reset_config
+
+    tty_printf '\n%s=== SteamOS Bootstrap Wizard ===%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    tty_printf 'User: %s | Host: %s | Arch: %s\n' "${CURRENT_USER:-$(id -un)}" "$host_name" "$ARCH"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        tty_printf '%s[DRY RUN — no system changes will be made]%s\n' "$C_YELLOW" "$C_RESET"
+    fi
+    tty_printf '%sSteamOS-safe: never modifies /usr or disables steamos-readonly.%s\n' "$C_DIM" "$C_RESET"
+    tty_printf '%sPress Enter to accept defaults shown in [brackets].%s\n' "$C_DIM" "$C_RESET"
+
+    prompt_ssh_config
+    prompt_wol_config
+    prompt_chromoting_config
+    prompt_mce_config
+
+    local proceed_prompt="Proceed with installation? [Y]es / [r]econfigure / [q]uit: "
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        proceed_prompt="Preview dry-run actions? [Y]es / [r]econfigure / [q]uit: "
+    fi
+
     while true; do
-        reset_config
-
-        tty_printf '\n%s=== SteamOS Bootstrap Wizard ===%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
-        tty_printf 'User: %s | Host: %s | Arch: %s\n' "${CURRENT_USER:-$(id -un)}" "$host_name" "$ARCH"
-        tty_printf '%sSteamOS-safe: never modifies /usr or disables steamos-readonly.%s\n' "$C_DIM" "$C_RESET"
-        tty_printf '%sPress Enter to accept defaults shown in [brackets].%s\n' "$C_DIM" "$C_RESET"
-
-        prompt_ssh_config
-        prompt_wol_config
-        prompt_chromoting_config
-        prompt_mce_config
-
         if [[ "$DO_SSH" -eq 0 && "$DO_WOL" -eq 0 && "$DO_CHROMOTING" -eq 0 && "$DO_MCE" -eq 0 ]]; then
             tty_printf '\nNo components selected.\n'
             prompt_input action "Reconfigure [r] or quit [Q]? "
             action="$(trim_whitespace "$action")"
             if [[ "${action,,}" == "r" || "${action,,}" == "reconfigure" ]]; then
+                reconfigure_wizard_section
                 continue
             fi
             log "No components selected. Exiting without changes."
@@ -1272,13 +1401,14 @@ run_interactive_wizard() {
         print_selected_plan
 
         while true; do
-            prompt_input action "Proceed with installation? [Y]es / [r]econfigure / [q]uit: "
+            prompt_input action "$proceed_prompt"
             action="$(trim_whitespace "$action")"
             case "${action,,}" in
                 ""|y|yes)
                     return 0
                     ;;
                 r|reconfigure)
+                    reconfigure_wizard_section
                     break
                     ;;
                 q|quit|n|no)
@@ -1307,28 +1437,14 @@ ensure_sudo_ready() {
     if [[ ( "$pw_status" == "NP" || "$pw_status" == "L" ) ]] && ! sudo -n true 2>/dev/null; then
         log "Fresh SteamOS account '${user_name}' has no password set yet."
         log "A password is required for sudo (system services) and SSH password login."
-        if has_tty; then
-            if ! passwd </dev/tty; then
-                die "Failed to set password for '${user_name}'."
-            fi
-        else
-            die "No interactive TTY available to set a password. Run 'passwd' in Konsole first, then re-run this script."
+        if ! passwd </dev/tty; then
+            die "Failed to set password for '${user_name}'."
         fi
     fi
 
     if ! sudo -n true 2>/dev/null; then
         log "Requesting sudo credentials for system service setup..."
-        local sudo_ok=0
-        if has_tty; then
-            if sudo -v </dev/tty; then
-                sudo_ok=1
-            fi
-        else
-            if sudo -v; then
-                sudo_ok=1
-            fi
-        fi
-        if [[ "$sudo_ok" -ne 1 ]]; then
+        if ! sudo -v </dev/tty; then
             if [[ -z "$pw_status" ]]; then
                 die "Failed to obtain sudo credentials. If your SteamOS account '${user_name}' has no password yet, run 'passwd' in Konsole first and re-run this script."
             else
@@ -1653,13 +1769,41 @@ EOF
 }
 
 extract_crd_code_from_input() {
-    local raw="$1"
-    # Accept either a raw OAuth code ("4/0A...") or the full Google headless command snippet.
-    if [[ "$raw" =~ --code=[\"\']?([^\"\'\ ]+) ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
+    local raw
+    raw="$(trim_whitespace "$1")"
+    [[ -z "$raw" ]] && return 0
+
+    local candidate=""
+    local re_dq='--code="([^"]*)"'
+    local re_sq="--code='([^']*)'"
+    local re_bare='--code=([^[:space:]"'"'"']+)'
+    local re_sp_dq='--code[[:space:]]+"([^"]*)"'
+    local re_sp_sq="--code[[:space:]]+'([^']*)'"
+    local re_sp_bare='--code[[:space:]]+([^[:space:]"'"'"']+)'
+
+    if [[ "$raw" =~ $re_dq ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ $re_sq ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ $re_bare ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ $re_sp_dq ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ $re_sp_sq ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ $re_sp_bare ]]; then
+        candidate="${BASH_REMATCH[1]}"
+    elif [[ "$raw" == *"--code"* ]]; then
+        return 0
     else
-        printf '%s' "$raw"
+        candidate="$(strip_matching_quotes "$raw")"
     fi
+
+    candidate="$(trim_whitespace "$candidate")"
+    if [[ -z "$candidate" || "$candidate" =~ [[:space:]] ]]; then
+        return 0
+    fi
+    printf '%s' "$candidate"
 }
 
 has_crd_host_config() {
@@ -1679,7 +1823,7 @@ install_chromoting() {
         tarball_url="${release_base}/steamos-chromoting-linux-x86_64.tar.gz"
     fi
 
-    curl_https --retry 3 --retry-delay 2 -o "$tarball" "$tarball_url"
+    curl_download --retry 3 --retry-delay 2 -o "$tarball" "$tarball_url"
     verify_release_asset_sha256 "$tarball" "$tarball_url" "$release_base" "$CHROMOTING_SHA256" "SteamOS-Chromoting"
     verify_tarball_paths "$tarball"
     mkdir -p "$extract_dir"
@@ -1708,27 +1852,83 @@ install_chromoting() {
 
     local crd_bin="$HOME/.local/share/steamos-chromoting/bin/steamos-crd"
     [[ -x "$crd_bin" ]] || die "Expected SteamOS-Chromoting CLI not found or not executable: $crd_bin"
-    if [[ -n "$CRD_CODE" ]]; then
-        local parsed_code
-        parsed_code="$(extract_crd_code_from_input "$CRD_CODE")"
-        local setup_args=("--code=$parsed_code")
-        if [[ -n "$CRD_NAME" ]]; then
-            setup_args+=("--name=$CRD_NAME")
-        fi
-        log "Registering host with Chrome Remote Desktop..."
-        if [[ -n "$CRD_PIN" ]]; then
-            local setup_help=""
-            setup_help="$("$crd_bin" setup --help 2>&1 || true)"
-            if grep -q -- '--pin-stdin' <<< "$setup_help"; then
-                setup_args+=("--pin-stdin")
-                "$crd_bin" setup "${setup_args[@]}" <<< "$CRD_PIN"
+    if [[ "$CRD_PAIR_MODE" == "headless" || -n "$CRD_CODE" ]]; then
+        local pair_code="$CRD_CODE"
+        local raw_code="" parsed_code=""
+        while true; do
+            if [[ -z "$pair_code" ]]; then
+                if ! has_tty; then
+                    warn "No TTY available to enter Chrome Remote Desktop auth code; skipping pairing."
+                    break
+                fi
+                tty_printf '\nChrome Remote Desktop headless pairing:\n'
+                tty_printf '  Open https://remotedesktop.google.com/headless and copy the auth code or command.\n'
+                prompt_input raw_code "  Auth code or headless command (Enter to skip pairing for now): "
+                raw_code="$(trim_whitespace "$raw_code")"
+                if [[ -z "$raw_code" ]]; then
+                    warn "Skipped Chrome Remote Desktop pairing; run ${CRD_BIN_DISPLAY} gui install-wizard or setup later."
+                    break
+                fi
+                parsed_code="$(extract_crd_code_from_input "$raw_code")"
+                if [[ -z "$parsed_code" ]]; then
+                    tty_printf '  Invalid auth code. Try again or press Enter to skip.\n'
+                    continue
+                fi
             else
-                setup_args+=("--pin=$CRD_PIN")
-                "$crd_bin" setup "${setup_args[@]}"
+                if [[ "$pair_code" == *"--code"* ]]; then
+                    parsed_code="$(extract_crd_code_from_input "$pair_code")"
+                else
+                    parsed_code="$pair_code"
+                fi
+                if [[ -z "$parsed_code" ]]; then
+                    warn "Provided Chrome Remote Desktop auth code is invalid."
+                    pair_code=""
+                    if has_tty && prompt_yes_no "  Enter a fresh auth code?" "y"; then
+                        continue
+                    fi
+                    break
+                fi
             fi
-        else
-            "$crd_bin" setup "${setup_args[@]}"
-        fi
+
+            local setup_args=("--code=$parsed_code")
+            if [[ -n "$CRD_NAME" ]]; then
+                setup_args+=("--name=$CRD_NAME")
+            fi
+            log "Registering host with Chrome Remote Desktop..."
+            local setup_ok=0
+            if [[ -n "$CRD_PIN" ]]; then
+                local setup_help=""
+                setup_help="$("$crd_bin" setup --help 2>&1 || true)"
+                if grep -q -- '--pin-stdin' <<< "$setup_help"; then
+                    setup_args+=("--pin-stdin")
+                    if "$crd_bin" setup "${setup_args[@]}" <<< "$CRD_PIN"; then
+                        setup_ok=1
+                    fi
+                else
+                    setup_args+=("--pin=$CRD_PIN")
+                    if "$crd_bin" setup "${setup_args[@]}"; then
+                        setup_ok=1
+                    fi
+                fi
+            else
+                if "$crd_bin" setup "${setup_args[@]}"; then
+                    setup_ok=1
+                fi
+            fi
+
+            if [[ "$setup_ok" -eq 1 ]]; then
+                break
+            fi
+
+            warn "Chrome Remote Desktop pairing failed (the auth code may have expired or been invalid)."
+            pair_code=""
+            CRD_CODE=""
+            if has_tty && prompt_yes_no "  Try again with a fresh auth code?" "y"; then
+                continue
+            fi
+            warn "Continuing without Chrome Remote Desktop pairing; pair later via: ${CRD_BIN_DISPLAY} gui install-wizard"
+            break
+        done
         CRD_PIN=""
         CRD_CODE=""
     elif has_crd_host_config; then
@@ -1840,7 +2040,7 @@ acquire_mce_binary() {
     go_url="https://go.dev/dl/${go_ver}.linux-${GO_ARCH}.tar.gz"
 
     log "No prebuilt SteamOS-MCE release binary found; downloading ephemeral Go (${go_ver}) into ${TMP_WORK_DIR}..."
-    curl_https --retry 3 --retry-delay 2 -o "$go_tar" "$go_url"
+    curl_download --retry 3 --retry-delay 2 -o "$go_tar" "$go_url"
 
     go_sha_content="$(curl_https --max-time 30 --retry 2 "${go_url}.sha256" 2>/dev/null || true)"
     if [[ -z "$go_sha_content" ]]; then
@@ -1966,7 +2166,7 @@ install_mce() {
         warn "No tagged release found for SteamOS-MCE; falling back to 'main' branch archive."
     fi
 
-    curl_https --retry 3 --retry-delay 2 -o "$tarball" "$repo_url"
+    curl_download --retry 3 --retry-delay 2 -o "$tarball" "$repo_url"
     if [[ -n "$MCE_REPO_SHA256" ]]; then
         verify_sha256 "$tarball" "$MCE_REPO_SHA256" "SteamOS-MCE source archive"
         log "Verified pinned SHA256 checksum for SteamOS-MCE source archive."
@@ -1997,10 +2197,108 @@ install_mce() {
     log "SteamOS-MCE installation complete."
 }
 
+print_dry_run_plan() {
+    local user_name="${CURRENT_USER:-$(id -un)}"
+    local host_name="${HOST_NAME:-$(uname -n)}"
+
+    printf '\n=== Dry Run: Planned Actions (no changes made) ===\n'
+    printf 'User / Host : %s@%s (%s)\n' "$user_name" "$host_name" "$ARCH"
+
+    if [[ "$DO_SSH" -eq 1 ]]; then
+        detect_ssh_unit
+        printf '\n[OpenSSH]\n'
+        printf '  Service   : Enable & start %s (disable conflicting socket if active)\n' "$SSH_UNIT"
+        if [[ "${#SSH_KEYS[@]}" -gt 0 ]]; then
+            printf '  Keys      : Append %d key entry/entries to %s/.ssh/authorized_keys\n' "${#SSH_KEYS[@]}" "$HOME"
+        else
+            printf '  Keys      : No extra keys to append\n'
+        fi
+        if [[ "$SSH_DISABLE_PASSWORD_AUTH" -eq 1 ]]; then
+            printf '  Hardening : Write %s (key-only login, checked via sshd -t)\n' "$SSHD_DROPIN_FILE"
+        fi
+    else
+        printf '\n[OpenSSH]\n  Action    : Skip\n'
+    fi
+
+    if [[ "$DO_WOL" -eq 1 ]]; then
+        printf '\n[Wake-on-LAN]\n'
+        printf '  Target    : %s\n' "${WOL_IFACE:-all physical wired NICs}"
+        printf '  NM Config : /etc/NetworkManager/conf.d/90-steamos-wol.conf + Ethernet profiles\n'
+        if command -v ethtool >/dev/null 2>&1; then
+            printf '  Udev Rule : /etc/udev/rules.d/90-steamos-wol.rules + live ethtool wol g\n'
+        else
+            printf '  Udev Rule : Skip (ethtool not found)\n'
+        fi
+    else
+        printf '\n[Wake-on-LAN]\n  Action    : Skip\n'
+    fi
+
+    if [[ "$DO_CHROMOTING" -eq 1 ]]; then
+        local crd_url="$CHROMOTING_TARBALL_URL"
+        if [[ -n "$CHROMOTING_VERSION" ]]; then
+            crd_url="https://github.com/georgesak/SteamOS-Chromoting/releases/download/${CHROMOTING_VERSION}/steamos-chromoting-linux-x86_64.tar.gz"
+        fi
+        printf '\n[SteamOS-Chromoting]\n'
+        printf '  Source    : %s\n' "$crd_url"
+        printf '  Target    : %s/.local/share/steamos-chromoting\n' "$HOME"
+        if has_crd_host_config; then
+            printf '  Pairing   : Existing host config detected (upgrade & restart)\n'
+        else
+            case "$CRD_PAIR_MODE" in
+                gui) printf '  Pairing   : Launch GUI wizard (%s gui install-wizard)\n' "$CRD_BIN_DISPLAY" ;;
+                headless)
+                    if [[ -n "$CRD_CODE" ]]; then
+                        printf '  Pairing   : Headless setup with provided auth code & PIN (name: %s)\n' "${CRD_NAME:-$host_name}"
+                    else
+                        printf '  Pairing   : Headless setup (auth code prompted after install, name: %s)\n' "${CRD_NAME:-$host_name}"
+                    fi
+                    ;;
+                *) printf '  Pairing   : Skip (install only)\n' ;;
+            esac
+        fi
+    else
+        printf '\n[SteamOS-Chromoting]\n  Action    : Skip\n'
+    fi
+
+    if [[ "$DO_MCE" -eq 1 ]]; then
+        local planned_port="${MCE_EXISTING_PORT:-5151}"
+        case "$MCE_PORT_ACTION" in
+            set) planned_port="$MCE_PORT" ;;
+            clear) planned_port="5151" ;;
+        esac
+        local planned_allow="$MCE_EXISTING_ALLOW"
+        case "$MCE_ALLOW_ACTION" in
+            set) planned_allow="$MCE_ALLOW" ;;
+            clear) planned_allow="" ;;
+        esac
+
+        printf '\n[SteamOS-MCE]\n'
+        if [[ -n "$MCE_VERSION" ]]; then
+            printf '  Release   : Pinned tag %s\n' "$MCE_VERSION"
+        else
+            printf '  Release   : Latest GitHub release tag (fallback: main branch)\n'
+        fi
+        if [[ -n "$MCE_BIN" ]]; then
+            printf '  Binary    : Local binary %s\n' "$MCE_BIN"
+        elif [[ -n "$GO_VERSION_OVERRIDE" ]]; then
+            printf '  Binary    : Release binary or build with Go %s\n' "$GO_VERSION_OVERRIDE"
+        else
+            printf '  Binary    : Prebuilt release binary, system Go, or ephemeral Go\n'
+        fi
+        printf '  Service   : Install steamos-mce.service (~/.local/bin/steamos-mce)\n'
+        printf '  Env File  : %s (port: %s [%s], allowlist: %s [%s])\n' \
+            "$MCE_ENV_FILE" "$planned_port" "$MCE_PORT_ACTION" "${planned_allow:-unrestricted}" "$MCE_ALLOW_ACTION"
+    else
+        printf '\n[SteamOS-MCE]\n  Action    : Skip\n'
+    fi
+    printf '\n'
+    log "Dry run complete. No changes were made."
+}
+
 print_summary() {
     local user_name="${CURRENT_USER:-$(id -un)}"
     local host_name short_host
-    host_name="$(uname -n)"
+    host_name="${HOST_NAME:-$(uname -n)}"
     short_host="${host_name%%.*}"
     local ips="" primary_ip=""
     ips="$(detect_global_ipv4s)"
@@ -2079,9 +2377,9 @@ print_summary() {
             printf '  Access    : https://remotedesktop.google.com/access\n'
         else
             printf '  Status    : Installed (host registration pending)\n'
-            printf '  Pair GUI  : steamos-crd gui\n'
+            printf '  Pair GUI  : %s gui install-wizard\n' "$CRD_BIN_DISPLAY"
             printf '  Pair CLI  : Open https://remotedesktop.google.com/headless then run:\n'
-            printf '              ~/.local/share/steamos-chromoting/bin/steamos-crd setup --code="<AUTH_CODE>" --pin="<6_DIGIT_PIN>"\n'
+            printf '              %s setup --code="<AUTH_CODE>" --pin="<6_DIGIT_PIN>"\n' "$CRD_BIN_DISPLAY"
         fi
     fi
 
@@ -2111,12 +2409,12 @@ maybe_launch_crd_wizard() {
         return 0
     fi
 
-    if [[ "$CRD_GUI_MODE" == "always" ]]; then
+    if [[ "$CRD_PAIR_MODE" == "gui" ]]; then
         if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
             log "Launching SteamOS-Chromoting pairing wizard..."
             "$crd_bin" gui install-wizard
         else
-            warn "No active graphical session detected; run 'steamos-crd gui install-wizard' from Desktop Mode to pair."
+            warn "No active graphical session detected; run '${CRD_BIN_DISPLAY} gui install-wizard' from Desktop Mode to pair."
         fi
     fi
 }
@@ -2126,6 +2424,12 @@ main() {
     init_colors
     preflight_early
     run_interactive_wizard
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        print_dry_run_plan
+        return 0
+    fi
+
     preflight_post_wizard
     ensure_sudo_ready
 
