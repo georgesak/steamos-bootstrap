@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 # Bootstrap a fresh SteamOS installation with:
 #   1. OpenSSH server enabled (+ optional authorized_keys)
@@ -25,11 +25,19 @@ MCE_REPO_SHA256="${MCE_REPO_SHA256:-}"
 MCE_BIN_SHA256="${MCE_BIN_SHA256:-}"
 SSHD_CONFIG_FILE="/etc/ssh/sshd_config"
 SSHD_DROPIN_FILE="/etc/ssh/sshd_config.d/90-steamos-bootstrap.conf"
+OS_RELEASE_FILE="/etc/os-release"
+SYS_CLASS_NET="/sys/class/net"
+MIN_WORKDIR_KB_DEFAULT=131072
+MIN_WORKDIR_KB_GO=524288
 
 ARCH=""
 CHROMOTING_SUPPORTED=1
 STEP_CURRENT=0
 STEP_TOTAL=0
+CURRENT_USER=""
+CURRENT_STEP_NAME=""
+COMPLETED_STEPS=()
+IN_DIE=0
 
 C_BOLD=""
 C_DIM=""
@@ -97,6 +105,8 @@ reset_config() {
     MCE_PORT_ACTION="keep"
     MCE_ALLOW_ACTION="keep"
     MCE_RESOLVED_RELEASE_BASE=""
+    CURRENT_STEP_NAME=""
+    COMPLETED_STEPS=()
 }
 
 log() {
@@ -107,26 +117,83 @@ warn() {
     printf '[steamos-bootstrap] WARNING: %s\n' "$*" >&2
 }
 
+report_partial_progress() {
+    if [[ "${#COMPLETED_STEPS[@]}" -gt 0 ]]; then
+        local joined="" step
+        for step in "${COMPLETED_STEPS[@]}"; do
+            if [[ -z "$joined" ]]; then
+                joined="$step"
+            else
+                joined="${joined}, ${step}"
+            fi
+        done
+        printf '[steamos-bootstrap] Completed before error: %s\n' "$joined" >&2
+    fi
+}
+
 die() {
+    IN_DIE=1
     printf '[steamos-bootstrap] ERROR: %s\n' "$*" >&2
+    report_partial_progress
     exit 1
 }
 
 next_step() {
+    CURRENT_STEP_NAME="$*"
     STEP_CURRENT=$((STEP_CURRENT + 1))
     log "Step ${STEP_CURRENT}/${STEP_TOTAL}: $*"
 }
 
-cleanup() {
+on_err() {
+    local line="$1"
+    local cmd="$2"
+    local code="$3"
+    [[ "$IN_DIE" -eq 1 ]] && return 0
+    printf '[steamos-bootstrap] ERROR: Command failed (exit %s) at line %s' "$code" "$line" >&2
+    if [[ -n "${CURRENT_STEP_NAME:-}" ]]; then
+        printf ' during "%s"' "$CURRENT_STEP_NAME" >&2
+    fi
+    printf ': %s\n' "$cmd" >&2
+    report_partial_progress
+}
+
+stop_sudo_keepalive() {
     if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
         kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+        wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+        SUDO_KEEPALIVE_PID=""
     fi
+}
+
+cleanup_work_dir() {
     if [[ -n "${TMP_WORK_DIR:-}" && -d "$TMP_WORK_DIR" ]]; then
         rm -rf "$TMP_WORK_DIR"
     fi
+    TMP_WORK_DIR=""
+}
+
+cleanup() {
+    stop_sudo_keepalive
+    cleanup_work_dir
+    if has_tty; then
+        stty echo </dev/tty 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
+trap 'on_err "$LINENO" "$BASH_COMMAND" "$?"' ERR
 trap 'printf "\n[steamos-bootstrap] Interrupted by user.\n" >&2; exit 130' INT
+trap 'printf "\n[steamos-bootstrap] Terminated.\n" >&2; exit 143' TERM
+trap 'exit 129' HUP
+
+dump_unit_failure_logs() {
+    local unit="$1"
+    command -v journalctl >/dev/null 2>&1 || return 0
+    local logs=""
+    logs="$(sudo -n journalctl -u "$unit" -n 15 --no-pager 2>/dev/null || journalctl -u "$unit" -n 15 --no-pager 2>/dev/null || true)"
+    if [[ -n "$logs" ]]; then
+        printf '[steamos-bootstrap] Recent %s logs:\n%s\n' "$unit" "$logs" >&2
+    fi
+}
 
 usage() {
     cat <<'EOF'
@@ -263,10 +330,30 @@ parse_args() {
     die "This script is interactive and does not accept CLI options (got: $1). Run without arguments, or use --help."
 }
 
+check_steamos_os() {
+    [[ -r "$OS_RELEASE_FILE" ]] || return 0
+    if grep -Eiq '^(ID=.*steamos|ID_LIKE=.*steamos|NAME=.*SteamOS)' "$OS_RELEASE_FILE"; then
+        return 0
+    fi
+    local distro=""
+    distro="$(awk '/^PRETTY_NAME=/ {sub(/^PRETTY_NAME=/, ""); print; exit}' "$OS_RELEASE_FILE" 2>/dev/null || true)"
+    if [[ -z "$distro" ]]; then
+        distro="$(awk '/^ID=/ {sub(/^ID=/, ""); print; exit}' "$OS_RELEASE_FILE" 2>/dev/null || true)"
+    fi
+    distro="$(trim_whitespace "$distro")"
+    distro="$(strip_matching_quotes "$distro")"
+    warn "Detected non-SteamOS distribution (${distro:-unknown}); continuing, though this script is designed for SteamOS."
+}
+
 preflight_early() {
+    (( ${BASH_VERSINFO[0]:-0} >= 4 )) || die "Bash 4.0 or newer is required (detected ${BASH_VERSION:-unknown})."
+    [[ "$(uname -s)" == "Linux" ]] || die "This script only supports Linux (SteamOS). Detected OS: $(uname -s)."
+
     if [[ "$(id -u)" -eq 0 ]]; then
         die "Do not run this script as root or with sudo. Run as your normal SteamOS user (e.g. 'deck')."
     fi
+
+    CURRENT_USER="$(id -un)"
 
     if ! has_tty; then
         die "Interactive terminal (/dev/tty) required. Run this script in Konsole or an interactive SSH session."
@@ -274,7 +361,7 @@ preflight_early() {
 
     local missing=()
     local cmd
-    for cmd in curl tar systemctl; do
+    for cmd in curl tar gzip awk grep find systemctl; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             missing+=("$cmd")
         fi
@@ -282,6 +369,8 @@ preflight_early() {
     if [[ "${#missing[@]}" -gt 0 ]]; then
         die "Missing required command(s): ${missing[*]}"
     fi
+
+    check_steamos_os
 
     ARCH="$(uname -m)"
     case "$ARCH" in
@@ -300,6 +389,58 @@ preflight_early() {
     esac
 }
 
+try_create_exec_workdir() {
+    local base_dir="$1"
+    local min_kb="$2"
+
+    mkdir -p "$base_dir" 2>/dev/null || return 1
+
+    if command -v df >/dev/null 2>&1; then
+        local avail_kb=""
+        avail_kb="$(df -Pk "$base_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+        if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( 10#$avail_kb < min_kb )); then
+            return 1
+        fi
+    fi
+
+    local probe_dir=""
+    probe_dir="$(mktemp -d "${base_dir%/}/steamos-bootstrap.XXXXXX" 2>/dev/null)" || return 1
+    local probe_script="${probe_dir}/.exec-probe.sh"
+    if ! printf '#!/usr/bin/env bash\nexit 0\n' > "$probe_script" 2>/dev/null; then
+        rm -rf "$probe_dir" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod +x "$probe_script" 2>/dev/null || ! "$probe_script" 2>/dev/null; then
+        rm -rf "$probe_dir" 2>/dev/null || true
+        return 1
+    fi
+    rm -f "$probe_script" 2>/dev/null || true
+    TMP_WORK_DIR="$probe_dir"
+    return 0
+}
+
+create_work_dir() {
+    local min_kb="$MIN_WORKDIR_KB_DEFAULT"
+    if [[ "$DO_MCE" -eq 1 && -z "$MCE_BIN" ]]; then
+        min_kb="$MIN_WORKDIR_KB_GO"
+    fi
+
+    local primary="${TMPDIR:-/tmp}"
+    if try_create_exec_workdir "$primary" "$min_kb"; then
+        return 0
+    fi
+
+    local fallback="${XDG_CACHE_HOME:-$HOME/.cache}"
+    if [[ "$fallback" != "$primary" ]]; then
+        warn "Primary temp directory '${primary}' is not executable (noexec) or lacks ~$((min_kb / 1024)) MB free space; falling back to '${fallback}'."
+        if try_create_exec_workdir "$fallback" "$min_kb"; then
+            return 0
+        fi
+    fi
+
+    die "Could not create an executable temporary working directory with at least $((min_kb / 1024)) MB free space."
+}
+
 preflight_post_wizard() {
     if [[ "$DO_SSH" -eq 1 || "$DO_WOL" -eq 1 || "$DO_MCE" -eq 1 ]]; then
         if ! command -v sudo >/dev/null 2>&1; then
@@ -311,7 +452,7 @@ preflight_post_wizard() {
         die "Unsupported CPU architecture for SteamOS-MCE automatic install: $ARCH"
     fi
 
-    TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/steamos-bootstrap.XXXXXX")"
+    create_work_dir
 }
 
 curl_https() {
@@ -572,8 +713,8 @@ prompt_wol_config() {
     local idx=2 iface mac operstate
     if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
         for iface in "${WOL_INTERFACES[@]}"; do
-            mac="$(cat "/sys/class/net/$iface/address" 2>/dev/null || printf 'unknown')"
-            operstate="$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || printf 'unknown')"
+            mac="$(cat "${SYS_CLASS_NET}/${iface}/address" 2>/dev/null || printf 'unknown')"
+            operstate="$(cat "${SYS_CLASS_NET}/${iface}/operstate" 2>/dev/null || printf 'unknown')"
             tty_printf '    %d) %s (MAC %s, state: %s)\n' "$idx" "$iface" "$mac" "$operstate"
             idx=$((idx + 1))
         done
@@ -815,6 +956,17 @@ normalize_and_validate_mce_allow() {
     printf '%s' "$joined"
 }
 
+is_virtual_net_iface() {
+    case "$1" in
+        lo|docker*|br-*|veth*|virbr*|cni*|podman*|tailscale*|wg*|tun*|tap*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 detect_local_ipv4_subnets() {
     command -v ip >/dev/null 2>&1 || return 0
     local line cidr dev seen="" out=""
@@ -825,11 +977,7 @@ detect_local_ipv4_subnets() {
         else
             continue
         fi
-        case "$dev" in
-            lo|docker*|br-*|veth*|virbr*|cni*|podman*|tailscale*|wg*|tun*|tap*)
-                continue
-                ;;
-        esac
+        is_virtual_net_iface "$dev" && continue
         is_valid_ip_or_cidr "$cidr" || continue
         if [[ ",${seen}," != *",${cidr},"* ]]; then
             seen="${seen},${cidr}"
@@ -841,6 +989,57 @@ detect_local_ipv4_subnets() {
         fi
     done < <(ip -4 route show scope link proto kernel 2>/dev/null || true)
     printf '%s' "$out"
+}
+
+detect_global_ipv4s() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local dev cidr ip_addr non_virt="" all_ips=""
+    while read -r dev cidr; do
+        [[ -n "$dev" && -n "$cidr" ]] || continue
+        ip_addr="${cidr%%/*}"
+        is_valid_ipv4 "$ip_addr" || continue
+        if [[ " ${all_ips} " != *" ${ip_addr} "* ]]; then
+            all_ips="${all_ips:+${all_ips} }${ip_addr}"
+        fi
+        if ! is_virtual_net_iface "$dev"; then
+            if [[ " ${non_virt} " != *" ${ip_addr} "* ]]; then
+                non_virt="${non_virt:+${non_virt} }${ip_addr}"
+            fi
+        fi
+    done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2, $4}' || true)
+    if [[ -n "$non_virt" ]]; then
+        printf '%s' "$non_virt"
+    else
+        printf '%s' "$all_ips"
+    fi
+}
+
+detect_primary_ipv4() {
+    local route_out="" route_dev="" route_src=""
+    if command -v ip >/dev/null 2>&1; then
+        route_out="$(ip -4 route get 1.1.1.1 2>/dev/null || true)"
+        if [[ "$route_out" =~ [[:space:]]dev[[:space:]]+([^[:space:]]+) ]]; then
+            route_dev="${BASH_REMATCH[1]}"
+        fi
+        if [[ "$route_out" =~ [[:space:]]src[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            route_src="${BASH_REMATCH[1]}"
+        fi
+        if [[ -n "$route_src" ]] && is_valid_ipv4 "$route_src" && [[ -n "$route_dev" ]] && ! is_virtual_net_iface "$route_dev"; then
+            printf '%s' "$route_src"
+            return 0
+        fi
+    fi
+
+    local global_ips=""
+    global_ips="$(detect_global_ipv4s)"
+    if [[ -n "$global_ips" ]]; then
+        printf '%s' "${global_ips%% *}"
+        return 0
+    fi
+
+    if [[ -n "$route_src" ]] && is_valid_ipv4 "$route_src"; then
+        printf '%s' "$route_src"
+    fi
 }
 
 prompt_mce_config() {
@@ -1050,7 +1249,7 @@ run_interactive_wizard() {
         reset_config
 
         tty_printf '\n%s=== SteamOS Bootstrap Wizard ===%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
-        tty_printf 'User: %s | Host: %s | Arch: %s\n' "$USER" "$host_name" "$ARCH"
+        tty_printf 'User: %s | Host: %s | Arch: %s\n' "${CURRENT_USER:-$(id -un)}" "$host_name" "$ARCH"
         tty_printf '%sSteamOS-safe: never modifies /usr or disables steamos-readonly.%s\n' "$C_DIM" "$C_RESET"
         tty_printf '%sPress Enter to accept defaults shown in [brackets].%s\n' "$C_DIM" "$C_RESET"
 
@@ -1099,16 +1298,19 @@ ensure_sudo_ready() {
         return 0
     fi
 
+    local user_name="${CURRENT_USER:-$(id -un)}"
     local pw_status=""
     if command -v passwd >/dev/null 2>&1; then
-        pw_status="$(passwd -S "$USER" 2>/dev/null | awk '{print $2}' || true)"
+        pw_status="$(passwd -S "$user_name" 2>/dev/null | awk '{print $2}' || true)"
     fi
 
     if [[ ( "$pw_status" == "NP" || "$pw_status" == "L" ) ]] && ! sudo -n true 2>/dev/null; then
-        log "Fresh SteamOS account '$USER' has no password set yet."
+        log "Fresh SteamOS account '${user_name}' has no password set yet."
         log "A password is required for sudo (system services) and SSH password login."
         if has_tty; then
-            passwd </dev/tty
+            if ! passwd </dev/tty; then
+                die "Failed to set password for '${user_name}'."
+            fi
         else
             die "No interactive TTY available to set a password. Run 'passwd' in Konsole first, then re-run this script."
         fi
@@ -1116,19 +1318,36 @@ ensure_sudo_ready() {
 
     if ! sudo -n true 2>/dev/null; then
         log "Requesting sudo credentials for system service setup..."
+        local sudo_ok=0
         if has_tty; then
-            sudo -v </dev/tty
+            if sudo -v </dev/tty; then
+                sudo_ok=1
+            fi
         else
-            sudo -v
+            if sudo -v; then
+                sudo_ok=1
+            fi
+        fi
+        if [[ "$sudo_ok" -ne 1 ]]; then
+            if [[ -z "$pw_status" ]]; then
+                die "Failed to obtain sudo credentials. If your SteamOS account '${user_name}' has no password yet, run 'passwd' in Konsole first and re-run this script."
+            else
+                die "Failed to obtain sudo credentials for '${user_name}'."
+            fi
         fi
     fi
 
     (
+        sleep_pid=""
+        trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
         while kill -0 "$$" 2>/dev/null; do
             sudo -n true 2>/dev/null || break
-            sleep 45
+            sleep 45 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || true
+            sleep_pid=""
         done
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
     SUDO_KEEPALIVE_PID=$!
 }
 
@@ -1284,12 +1503,20 @@ enable_ssh() {
     detect_ssh_unit
     install_ssh_keys
     configure_ssh_hardening
+
+    local ssh_socket="${SSH_UNIT%.service}.socket"
+    if systemctl is-active --quiet "$ssh_socket" 2>/dev/null || systemctl is-enabled --quiet "$ssh_socket" 2>/dev/null; then
+        warn "Disabling ${ssh_socket} so ${SSH_UNIT} can manage port 22 directly."
+        sudo systemctl disable --now "$ssh_socket" 2>/dev/null || warn "Could not disable ${ssh_socket}; ${SSH_UNIT} may conflict on port 22."
+    fi
+
     sudo systemctl enable --now "$SSH_UNIT"
     if [[ "$SSH_PASSWORD_AUTH_DISABLED" -eq 1 ]]; then
         sudo systemctl reload-or-restart "$SSH_UNIT"
     fi
 
     if ! systemctl is-active --quiet "$SSH_UNIT"; then
+        dump_unit_failure_logs "$SSH_UNIT"
         die "SSH service ($SSH_UNIT) failed to reach active state."
     fi
     log "SSH service ($SSH_UNIT) is enabled and active."
@@ -1298,16 +1525,16 @@ enable_ssh() {
 detect_ethernet_interfaces() {
     WOL_INTERFACES=()
     if [[ -n "$WOL_IFACE" ]]; then
-        if [[ -d "/sys/class/net/$WOL_IFACE" ]]; then
+        if [[ -d "${SYS_CLASS_NET}/${WOL_IFACE}" ]]; then
             WOL_INTERFACES+=("$WOL_IFACE")
         else
-            warn "Interface '$WOL_IFACE' is not currently present under /sys/class/net; persistent Wake-on-LAN rules will still be installed for it."
+            warn "Interface '$WOL_IFACE' is not currently present under ${SYS_CLASS_NET}; persistent Wake-on-LAN rules will still be installed for it."
         fi
         return 0
     fi
 
     local net_path iface net_type
-    for net_path in /sys/class/net/*; do
+    for net_path in "${SYS_CLASS_NET}"/*; do
         [[ -e "$net_path" ]] || continue
         iface="${net_path##*/}"
         [[ "$iface" == "lo" ]] && continue
@@ -1322,6 +1549,9 @@ detect_ethernet_interfaces() {
 enable_wol() {
     next_step "Enabling Wake-on-LAN..."
     detect_ethernet_interfaces
+
+    local ethtool_bin=""
+    ethtool_bin="$(command -v ethtool 2>/dev/null || true)"
 
     # Layer 1: NetworkManager persistent drop-in
     if [[ -d /etc/NetworkManager ]] || command -v nmcli >/dev/null 2>&1; then
@@ -1356,22 +1586,25 @@ EOF
                     continue
                 fi
             fi
-            sudo nmcli connection modify "$uuid" 802-3-ethernet.wake-on-lan magic
+            sudo nmcli connection modify "$uuid" 802-3-ethernet.wake-on-lan magic \
+                || warn "Failed to update NetworkManager connection profile '$uuid'."
         done < <(nmcli -t -f UUID,TYPE,DEVICE connection show 2>/dev/null || true)
 
         local state
-        while IFS=':' read -r dev type state; do
+        while IFS=':' read -r type state dev; do
             [[ "$type" == "ethernet" && "$state" == "connected" ]] || continue
             if [[ -n "$WOL_IFACE" && "$dev" != "$WOL_IFACE" ]]; then
                 continue
             fi
-            sudo nmcli device reapply "$dev" 2>/dev/null || true
-        done < <(nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null || true)
+            if ! sudo nmcli device reapply "$dev" 2>/dev/null; then
+                if [[ -z "$ethtool_bin" ]]; then
+                    warn "Could not reapply Wake-on-LAN live on '$dev' via NetworkManager (and ethtool is not installed); reconnect the cable or reboot to activate."
+                fi
+            fi
+        done < <(nmcli -t -f TYPE,STATE,DEVICE device status 2>/dev/null || true)
     fi
 
     # Layer 3: udev rule + immediate ethtool application (when ethtool is present)
-    local ethtool_bin=""
-    ethtool_bin="$(command -v ethtool 2>/dev/null || true)"
     if [[ -n "$ethtool_bin" ]]; then
         local tmp_udev="$TMP_WORK_DIR/90-steamos-wol.rules"
         if [[ -n "$WOL_IFACE" ]]; then
@@ -1397,6 +1630,19 @@ EOF
                 fi
             done
         fi
+    fi
+
+    if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
+        local iface wakeup_file wakeup_val
+        for iface in "${WOL_INTERFACES[@]}"; do
+            wakeup_file="${SYS_CLASS_NET}/${iface}/device/power/wakeup"
+            if [[ -r "$wakeup_file" ]]; then
+                wakeup_val="$(cat "$wakeup_file" 2>/dev/null || true)"
+                if [[ "$wakeup_val" == "disabled" ]]; then
+                    warn "Kernel wakeup (${wakeup_file}) is 'disabled' for '${iface}'; Wake-on-LAN may not wake this system until enabled or configured in BIOS/UEFI."
+                fi
+            fi
+        done
     fi
 
     if [[ "$WOL_NM_CONFIGURED" -eq 0 && "$WOL_UDEV_CONFIGURED" -eq 0 ]]; then
@@ -1449,7 +1695,11 @@ install_chromoting() {
         pkg_dir="$(cd "$(dirname "$found_cli")/.." && pwd)"
     fi
 
-    chmod +x "$pkg_dir/cli/steamos-crd" "$pkg_dir/runtime/"*.sh
+    chmod +x "$pkg_dir/cli/steamos-crd"
+    local rt_sh
+    for rt_sh in "$pkg_dir/runtime/"*.sh; do
+        [[ -f "$rt_sh" ]] && chmod +x "$rt_sh"
+    done
     if [[ -f "$pkg_dir/dist/steamos-crd-bridge" ]]; then
         chmod +x "$pkg_dir/dist/steamos-crd-bridge"
     fi
@@ -1457,6 +1707,7 @@ install_chromoting() {
     "$pkg_dir/cli/steamos-crd" install
 
     local crd_bin="$HOME/.local/share/steamos-chromoting/bin/steamos-crd"
+    [[ -x "$crd_bin" ]] || die "Expected SteamOS-Chromoting CLI not found or not executable: $crd_bin"
     if [[ -n "$CRD_CODE" ]]; then
         local parsed_code
         parsed_code="$(extract_crd_code_from_input "$CRD_CODE")"
@@ -1565,16 +1816,21 @@ acquire_mce_binary() {
         rm -f "$dl_tmp"
     done
 
-    # Tier 3: system Go toolchain
-    if command -v go >/dev/null 2>&1; then
+    # Tier 3: system Go toolchain (skipped if user explicitly requested a Go version override)
+    if [[ -z "$GO_VERSION_OVERRIDE" ]] && command -v go >/dev/null 2>&1; then
         log "Building steamos-mce using system Go toolchain..."
-        (
+        mkdir -p "$TMP_WORK_DIR/go-cache" "$TMP_WORK_DIR/gopath"
+        if (
             cd "$repo_dir"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" \
+            CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" GOTOOLCHAIN=local \
+                GOCACHE="$TMP_WORK_DIR/go-cache" GOPATH="$TMP_WORK_DIR/gopath" \
                 go build -trimpath -ldflags="-s -w" -o "$dest_bin" ./cmd/steamos-mce
-        )
-        chmod +x "$dest_bin"
-        return 0
+        ); then
+            chmod +x "$dest_bin"
+            return 0
+        fi
+        rm -f "$dest_bin"
+        warn "System Go build failed; falling back to ephemeral Go toolchain..."
     fi
 
     # Tier 4: ephemeral Go toolchain in TMP_WORK_DIR (deleted on exit)
@@ -1583,7 +1839,7 @@ acquire_mce_binary() {
     go_ver="$(resolve_go_version)"
     go_url="https://go.dev/dl/${go_ver}.linux-${GO_ARCH}.tar.gz"
 
-    log "No prebuilt SteamOS-MCE release binary found; downloading ephemeral Go (${go_ver}) into /tmp..."
+    log "No prebuilt SteamOS-MCE release binary found; downloading ephemeral Go (${go_ver}) into ${TMP_WORK_DIR}..."
     curl_https --retry 3 --retry-delay 2 -o "$go_tar" "$go_url"
 
     go_sha_content="$(curl_https --max-time 30 --retry 2 "${go_url}.sha256" 2>/dev/null || true)"
@@ -1730,26 +1986,28 @@ install_mce() {
     acquire_mce_binary "$mce_repo" "$bin_dest"
 
     chmod +x "$mce_repo/scripts/install.sh"
-    "$mce_repo/scripts/install.sh" --user "$USER" --bin "$bin_dest"
+    "$mce_repo/scripts/install.sh" --user "${CURRENT_USER:-$(id -un)}" --bin "$bin_dest"
 
     configure_mce_env
 
     if ! systemctl is-active --quiet steamos-mce.service; then
+        dump_unit_failure_logs "steamos-mce.service"
         die "steamos-mce.service failed to reach active state."
     fi
     log "SteamOS-MCE installation complete."
 }
 
 print_summary() {
-    local host_name
+    local user_name="${CURRENT_USER:-$(id -un)}"
+    local host_name short_host
     host_name="$(uname -n)"
-    local ips=""
-    if command -v ip >/dev/null 2>&1; then
-        ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' | sed 's/ *$//' || true)"
-    fi
+    short_host="${host_name%%.*}"
+    local ips="" primary_ip=""
+    ips="$(detect_global_ipv4s)"
+    primary_ip="$(detect_primary_ipv4)"
 
     printf '\n=== SteamOS Bootstrap Summary ===\n'
-    printf 'User / Host : %s@%s\n' "$USER" "$host_name"
+    printf 'User / Host : %s@%s\n' "$user_name" "$host_name"
     if [[ -n "$ips" ]]; then
         printf 'IPv4 Address: %s\n' "$ips"
     fi
@@ -1760,11 +2018,10 @@ print_summary() {
         if [[ "$SSH_PASSWORD_AUTH_DISABLED" -eq 1 ]]; then
             printf '  Auth      : Public key only (%s)\n' "$SSHD_DROPIN_FILE"
         fi
-        if [[ -n "$ips" ]]; then
-            local first_ip="${ips%% *}"
-            printf '  Connect   : ssh %s@%s\n' "$USER" "$first_ip"
+        if [[ -n "$primary_ip" ]]; then
+            printf '  Connect   : ssh %s@%s\n' "$user_name" "$primary_ip"
         else
-            printf '  Connect   : ssh %s@%s.local\n' "$USER" "$host_name"
+            printf '  Connect   : ssh %s@%s.local\n' "$user_name" "$short_host"
         fi
     fi
 
@@ -1781,15 +2038,27 @@ print_summary() {
         fi
 
         if [[ "${#WOL_INTERFACES[@]}" -gt 0 ]]; then
-            local iface mac wol_state
+            local iface mac wol_state wakeup_file wakeup_val wol_notes
             for iface in "${WOL_INTERFACES[@]}"; do
-                mac="$(cat "/sys/class/net/$iface/address" 2>/dev/null || printf 'unknown')"
+                mac="$(cat "${SYS_CLASS_NET}/${iface}/address" 2>/dev/null || printf 'unknown')"
                 wol_state=""
                 if command -v ethtool >/dev/null 2>&1; then
-                    wol_state="$(sudo ethtool "$iface" 2>/dev/null | awk -F': ' '/^[[:space:]]*Wake-on:/ {print $2; exit}' || true)"
+                    wol_state="$(sudo -n ethtool "$iface" 2>/dev/null | awk -F':[[:space:]]+' '/^[[:space:]]*Wake-on:/ {print $2; exit}' || true)"
                 fi
+                wakeup_val=""
+                wakeup_file="${SYS_CLASS_NET}/${iface}/device/power/wakeup"
+                if [[ -r "$wakeup_file" ]]; then
+                    wakeup_val="$(cat "$wakeup_file" 2>/dev/null || true)"
+                fi
+                wol_notes=""
                 if [[ -n "$wol_state" ]]; then
-                    printf '  NIC       : %s (MAC %s, Wake-on: %s)\n' "$iface" "$mac" "$wol_state"
+                    wol_notes="Wake-on: ${wol_state}"
+                fi
+                if [[ "$wakeup_val" == "disabled" ]]; then
+                    wol_notes="${wol_notes:+${wol_notes}, }power/wakeup: disabled"
+                fi
+                if [[ -n "$wol_notes" ]]; then
+                    printf '  NIC       : %s (MAC %s, %s)\n' "$iface" "$mac" "$wol_notes"
                 else
                     printf '  NIC       : %s (MAC %s)\n' "$iface" "$mac"
                 fi
@@ -1862,21 +2131,28 @@ main() {
 
     STEP_TOTAL=$((DO_SSH + DO_WOL + DO_CHROMOTING + DO_MCE))
     STEP_CURRENT=0
+    COMPLETED_STEPS=()
 
     if [[ "$DO_SSH" -eq 1 ]]; then
         enable_ssh
+        COMPLETED_STEPS+=("SSH")
     fi
     if [[ "$DO_WOL" -eq 1 ]]; then
         enable_wol
+        COMPLETED_STEPS+=("Wake-on-LAN")
     fi
     if [[ "$DO_CHROMOTING" -eq 1 ]]; then
         install_chromoting
+        COMPLETED_STEPS+=("SteamOS-Chromoting")
     fi
     if [[ "$DO_MCE" -eq 1 ]]; then
         install_mce
+        COMPLETED_STEPS+=("SteamOS-MCE")
     fi
 
     print_summary
+    stop_sudo_keepalive
+    cleanup_work_dir
     maybe_launch_crd_wizard
 }
 
