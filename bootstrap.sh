@@ -11,10 +11,8 @@ set -euo pipefail
 
 CHROMOTING_TARBALL_URL="https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/steamos-chromoting-linux-x86_64.tar.gz"
 MCE_REPO_TARBALL_URL="https://github.com/georgesak/SteamOS-MCE/archive/refs/heads/main.tar.gz"
-MCE_RELEASE_URLS=(
-    "https://github.com/georgesak/SteamOS-MCE/releases/latest/download/steamos-mce-linux-amd64"
-    "https://github.com/georgesak/SteamOS-MCE/releases/latest/download/steamos-mce"
-)
+MCE_RELEASE_BASE_URL="https://github.com/georgesak/SteamOS-MCE/releases/latest/download"
+MCE_ENV_FILE="/etc/default/steamos-mce"
 GO_VERSION_URL="https://go.dev/VERSION?m=text"
 GO_FALLBACK_VERSION="go1.24.0"
 
@@ -49,6 +47,10 @@ MCE_BIN=""
 MCE_ALLOW=""
 MCE_PORT=""
 GO_VERSION_OVERRIDE=""
+MCE_EXISTING_PORT=""
+MCE_EXISTING_ALLOW=""
+MCE_PORT_ACTION="keep"  # "keep", "set", "clear"
+MCE_ALLOW_ACTION="keep" # "keep", "set", "clear"
 
 TMP_WORK_DIR=""
 SUDO_KEEPALIVE_PID=""
@@ -75,6 +77,10 @@ reset_config() {
     MCE_ALLOW=""
     MCE_PORT=""
     GO_VERSION_OVERRIDE=""
+    MCE_EXISTING_PORT=""
+    MCE_EXISTING_ALLOW=""
+    MCE_PORT_ACTION="keep"
+    MCE_ALLOW_ACTION="keep"
 }
 
 log() {
@@ -156,14 +162,20 @@ trim_whitespace() {
     printf '%s' "$_tw_val"
 }
 
+strip_matching_quotes() {
+    local _smq_val="$1"
+    if [[ ${#_smq_val} -ge 2 ]]; then
+        if [[ ( "${_smq_val:0:1}" == "'" && "${_smq_val: -1}" == "'" ) || ( "${_smq_val:0:1}" == '"' && "${_smq_val: -1}" == '"' ) ]]; then
+            _smq_val="${_smq_val:1:${#_smq_val}-2}"
+        fi
+    fi
+    printf '%s' "$_smq_val"
+}
+
 normalize_path() {
     local _np_val
     _np_val="$(trim_whitespace "$1")"
-    if [[ ${#_np_val} -ge 2 ]]; then
-        if [[ ( "${_np_val:0:1}" == "'" && "${_np_val: -1}" == "'" ) || ( "${_np_val:0:1}" == '"' && "${_np_val: -1}" == '"' ) ]]; then
-            _np_val="${_np_val:1:${#_np_val}-2}"
-        fi
-    fi
+    _np_val="$(strip_matching_quotes "$_np_val")"
     if [[ "$_np_val" == "~" ]]; then
         _np_val="$HOME"
     elif [[ "$_np_val" == "~/"* ]]; then
@@ -286,6 +298,51 @@ preflight_post_wizard() {
     TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/steamos-bootstrap.XXXXXX")"
 }
 
+is_private_key_file() {
+    grep -Eq -- '-----BEGIN .*PRIVATE KEY-----|PuTTY-User-Key-File-' "$1" 2>/dev/null
+}
+
+is_private_key_string() {
+    [[ "$1" =~ -----BEGIN[[:space:]].*PRIVATE[[:space:]]KEY-----|PuTTY-User-Key-File- ]]
+}
+
+is_valid_ssh_pubkey_string() {
+    local key_str="$1"
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        ssh-keygen -l -f - <<< "$key_str" >/dev/null 2>&1
+        return $?
+    fi
+    [[ "$key_str" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-) ]]
+}
+
+ensure_trailing_newline() {
+    local file="$1"
+    [[ -s "$file" ]] || return 0
+    local last_byte=""
+    if command -v od >/dev/null 2>&1; then
+        last_byte="$(tail -c 1 "$file" 2>/dev/null | od -An -tx1 | tr -d ' \t\n\r' || true)"
+        [[ "$last_byte" == "0a" ]] || printf '\n' >> "$file"
+    else
+        [[ -z "$(tail -c 1 "$file" 2>/dev/null)" ]] || printf '\n' >> "$file"
+    fi
+}
+
+append_authorized_key_line() {
+    local auth_file="$1"
+    local candidate
+    candidate="$(trim_whitespace "$2")"
+    [[ -z "$candidate" || "$candidate" == \#* ]] && return 1
+    if is_private_key_string "$candidate"; then
+        die "Refusing to install private key data into $auth_file."
+    fi
+    if grep -qxF -- "$candidate" "$auth_file"; then
+        return 1
+    fi
+    ensure_trailing_newline "$auth_file"
+    printf '%s\n' "$candidate" >> "$auth_file"
+    return 0
+}
+
 prompt_ssh_config() {
     tty_printf '\n%s[1/4] OpenSSH Server%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
     if ! prompt_yes_no "Enable OpenSSH server (sshd)?" "y"; then
@@ -302,18 +359,36 @@ prompt_ssh_config() {
             [[ -z "$raw" ]] && break
 
             cand="$(normalize_path "$raw")"
-            if [[ -f "$cand" ]]; then
-                SSH_KEYS+=("$cand")
+            if [[ -d "$cand" ]]; then
+                tty_printf '    Path is a directory, not a key file: %s\n' "$cand"
+            elif [[ -f "$cand" ]]; then
+                if [[ ! -r "$cand" ]]; then
+                    tty_printf '    File is not readable: %s\n' "$cand"
+                    continue
+                fi
+                if is_private_key_file "$cand"; then
+                    tty_printf "    Refused: '%s' appears to be a private key. Provide a public key (.pub) instead.\n" "$cand"
+                    continue
+                fi
+                if command -v ssh-keygen >/dev/null 2>&1 && ! ssh-keygen -l -f "$cand" >/dev/null 2>&1; then
+                    tty_printf "    Warning: '%s' does not appear to contain valid SSH public key(s).\n" "$cand"
+                    if ! prompt_yes_no "    Add it anyway?" "n"; then
+                        continue
+                    fi
+                fi
+                SSH_KEYS+=("file:$cand")
                 tty_printf '    Added key file: %s\n' "$cand"
-            elif [[ "$raw" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-) ]]; then
-                SSH_KEYS+=("$raw")
+            elif is_private_key_string "$raw"; then
+                tty_printf '    Refused: Input appears to be a private key. Provide a public key instead.\n'
+            elif is_valid_ssh_pubkey_string "$raw"; then
+                SSH_KEYS+=("key:$raw")
                 tty_printf '    Added SSH public key.\n'
-            elif [[ "$cand" == */* || "$cand" == *.pub ]]; then
+            elif [[ ( "$cand" == */* || "$cand" == *.pub ) && ! "$raw" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-) ]]; then
                 tty_printf '    File not found: %s\n' "$cand"
             else
                 tty_printf '    Warning: Input does not look like a standard SSH public key.\n'
                 if prompt_yes_no "    Add it anyway?" "n"; then
-                    SSH_KEYS+=("$raw")
+                    SSH_KEYS+=("key:$raw")
                 fi
             fi
         done
@@ -357,14 +432,14 @@ prompt_wol_config() {
             while true; do
                 prompt_input manual_iface "  Interface name (e.g. enp3s0): "
                 manual_iface="$(trim_whitespace "$manual_iface")"
-                if [[ -n "$manual_iface" && "$manual_iface" =~ ^[a-zA-Z0-9._:@-]+$ ]]; then
+                if [[ -n "$manual_iface" && "$manual_iface" != "." && "$manual_iface" != ".." && ${#manual_iface} -le 15 && "$manual_iface" =~ ^[a-zA-Z0-9._:@-]+$ ]]; then
                     WOL_IFACE="$manual_iface"
                     break 2
                 fi
-                tty_printf '  Invalid interface name. Allowed characters: a-z, A-Z, 0-9, ., _, :, @, -.\n'
+                tty_printf '  Invalid interface name (1-15 chars; allowed: a-z, A-Z, 0-9, ., _, :, @, -; cannot be . or ..).\n'
             done
-        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 2 && choice <= ${#WOL_INTERFACES[@]} + 1 )); then
-            WOL_IFACE="${WOL_INTERFACES[$((choice - 2))]}"
+        elif [[ "$choice" =~ ^[1-9][0-9]{0,3}$ ]] && (( 10#$choice >= 2 && 10#$choice <= ${#WOL_INTERFACES[@]} + 1 )); then
+            WOL_IFACE="${WOL_INTERFACES[$((10#$choice - 2))]}"
             break
         else
             tty_printf '  Invalid selection.\n'
@@ -461,16 +536,35 @@ prompt_mce_config() {
         return 0
     fi
     DO_MCE=1
+    MCE_PORT_ACTION="keep"
+    MCE_ALLOW_ACTION="keep"
+
+    load_existing_mce_env "$MCE_ENV_FILE" 0
+    if [[ -n "$MCE_EXISTING_PORT" || -n "$MCE_EXISTING_ALLOW" ]]; then
+        tty_printf '  Existing config detected: port %s, allowlist %s\n' \
+            "${MCE_EXISTING_PORT:-5151}" "${MCE_EXISTING_ALLOW:-unrestricted}"
+    fi
 
     if prompt_yes_no "Customize SteamOS-MCE settings (port, IP allowlist, local binary)?" "n"; then
         local port_in allow_in bin_in bin_norm go_in
+        local port_prompt="  Listen port [${MCE_EXISTING_PORT:-5151}]: "
         while true; do
-            prompt_input port_in "  Listen port [5151]: "
+            prompt_input port_in "$port_prompt"
             port_in="$(trim_whitespace "$port_in")"
-            if [[ -z "$port_in" || "$port_in" == "5151" ]]; then
+            if [[ -z "$port_in" ]]; then
+                MCE_PORT_ACTION="keep"
                 MCE_PORT=""
                 break
-            elif [[ "$port_in" =~ ^[0-9]+$ ]] && (( port_in >= 1 && port_in <= 65535 )); then
+            elif [[ "$port_in" == "5151" ]]; then
+                if [[ -n "$MCE_EXISTING_PORT" ]]; then
+                    MCE_PORT_ACTION="clear"
+                else
+                    MCE_PORT_ACTION="keep"
+                fi
+                MCE_PORT=""
+                break
+            elif [[ "$port_in" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port_in >= 1 && 10#$port_in <= 65535 )); then
+                MCE_PORT_ACTION="set"
                 MCE_PORT="$port_in"
                 break
             else
@@ -478,12 +572,29 @@ prompt_mce_config() {
             fi
         done
 
+        local allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW (e.g. 192.168.1.0/24) [none]: "
+        if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+            allow_prompt="  Allowed client CIDRs for STEAMOS_MCE_ALLOW [${MCE_EXISTING_ALLOW}, or 'none' to clear]: "
+        fi
         while true; do
-            prompt_input allow_in "  Allowed client CIDRs for STEAMOS_MCE_ALLOW (e.g. 192.168.1.0/24) [none]: "
+            prompt_input allow_in "$allow_prompt"
             allow_in="$(trim_whitespace "$allow_in")"
             if [[ "$allow_in" == *$'\n'* ]]; then
                 tty_printf '  Value must not contain newlines.\n'
+            elif [[ -z "$allow_in" ]]; then
+                MCE_ALLOW_ACTION="keep"
+                MCE_ALLOW=""
+                break
+            elif [[ "${allow_in,,}" == "none" ]] || [[ -n "$MCE_EXISTING_ALLOW" && "$allow_in" == "-" ]]; then
+                if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+                    MCE_ALLOW_ACTION="clear"
+                else
+                    MCE_ALLOW_ACTION="keep"
+                fi
+                MCE_ALLOW=""
+                break
             else
+                MCE_ALLOW_ACTION="set"
                 MCE_ALLOW="$allow_in"
                 break
             fi
@@ -497,11 +608,15 @@ prompt_mce_config() {
                 break
             fi
             bin_norm="$(normalize_path "$bin_in")"
-            if [[ -f "$bin_norm" ]]; then
+            if [[ ! -f "$bin_norm" ]]; then
+                tty_printf '  File not found: %s\n' "$bin_norm"
+            elif [[ ! -r "$bin_norm" ]]; then
+                tty_printf '  File is not readable: %s\n' "$bin_norm"
+            elif ! is_elf_binary "$bin_norm"; then
+                tty_printf '  Not a valid Linux %s ELF binary: %s\n' "$ARCH" "$bin_norm"
+            else
                 MCE_BIN="$bin_norm"
                 break
-            else
-                tty_printf '  File not found: %s\n' "$bin_norm"
             fi
         done
 
@@ -561,9 +676,20 @@ print_selected_plan() {
     fi
 
     if [[ "$DO_MCE" -eq 1 ]]; then
-        local mce_details="port ${MCE_PORT:-5151}"
-        if [[ -n "$MCE_ALLOW" ]]; then
-            mce_details="${mce_details}, allow ${MCE_ALLOW}"
+        local planned_port="${MCE_EXISTING_PORT:-5151}"
+        case "$MCE_PORT_ACTION" in
+            set) planned_port="$MCE_PORT" ;;
+            clear) planned_port="5151" ;;
+        esac
+        local planned_allow="$MCE_EXISTING_ALLOW"
+        case "$MCE_ALLOW_ACTION" in
+            set) planned_allow="$MCE_ALLOW" ;;
+            clear) planned_allow="" ;;
+        esac
+
+        local mce_details="port ${planned_port}"
+        if [[ -n "$planned_allow" ]]; then
+            mce_details="${mce_details}, allow ${planned_allow}"
         else
             mce_details="${mce_details}, allowlist unrestricted"
         fi
@@ -671,9 +797,11 @@ ensure_sudo_ready() {
 }
 
 detect_ssh_unit() {
-    if systemctl list-unit-files sshd.service 2>/dev/null | grep -q '^sshd\.service'; then
+    local units
+    units="$(systemctl list-unit-files --no-pager --no-legend sshd.service ssh.service 2>/dev/null || true)"
+    if grep -q '^sshd\.service' <<< "$units"; then
         SSH_UNIT="sshd.service"
-    elif systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; then
+    elif grep -q '^ssh\.service' <<< "$units"; then
         SSH_UNIT="ssh.service"
     else
         SSH_UNIT="sshd.service"
@@ -692,23 +820,41 @@ install_ssh_keys() {
     touch "$auth_file"
     chmod 0600 "$auth_file"
 
-    local entry line added=0
+    local entry line path raw_key is_file added=0
     for entry in "${SSH_KEYS[@]}"; do
-        if [[ -f "$entry" ]]; then
+        is_file=0
+        path=""
+        raw_key=""
+        case "$entry" in
+            file:*)
+                is_file=1
+                path="${entry#file:}"
+                ;;
+            key:*)
+                raw_key="${entry#key:}"
+                ;;
+            *)
+                if [[ -f "$entry" ]]; then
+                    is_file=1
+                    path="$entry"
+                else
+                    raw_key="$entry"
+                fi
+                ;;
+        esac
+
+        if [[ "$is_file" -eq 1 ]]; then
+            [[ -f "$path" && -r "$path" ]] || die "SSH key file is missing or not readable: $path"
+            if is_private_key_file "$path"; then
+                die "Refusing to install private key file into authorized_keys: $path"
+            fi
             while IFS= read -r line || [[ -n "$line" ]]; do
-                line="${line%$'\r'}"
-                [[ -z "$line" ]] && continue
-                if ! grep -qxF -- "$line" "$auth_file"; then
-                    printf '%s\n' "$line" >> "$auth_file"
+                if append_authorized_key_line "$auth_file" "$line"; then
                     added=$((added + 1))
                 fi
-            done < "$entry"
-        else
-            line="${entry%$'\r'}"
-            if [[ -n "$line" ]] && ! grep -qxF -- "$line" "$auth_file"; then
-                printf '%s\n' "$line" >> "$auth_file"
-                added=$((added + 1))
-            fi
+            done < "$path"
+        elif append_authorized_key_line "$auth_file" "$raw_key"; then
+            added=$((added + 1))
         fi
     done
     log "Added $added SSH public key(s) to $auth_file."
@@ -806,7 +952,7 @@ EOF
     if [[ -n "$ethtool_bin" ]]; then
         local tmp_udev="$TMP_WORK_DIR/90-steamos-wol.rules"
         if [[ -n "$WOL_IFACE" ]]; then
-            printf 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="%s", RUN+="%s -s $name wol g"\n' \
+            printf 'ACTION=="add|move", SUBSYSTEM=="net", KERNEL=="%s", RUN+="%s -s $name wol g"\n' \
                 "$WOL_IFACE" "$ethtool_bin" > "$tmp_udev"
         else
             printf 'ACTION=="add", SUBSYSTEM=="net", DRIVERS=="?*", ATTR{type}=="1", ENV{DEVTYPE}!="wlan", RUN+="%s -s $name wol g"\n' \
@@ -848,7 +994,7 @@ extract_crd_code_from_input() {
 }
 
 has_crd_host_config() {
-    find "$HOME/.config/chrome-remote-desktop" -maxdepth 1 -name 'host#*.json' 2>/dev/null | grep -q .
+    compgen -G "$HOME/.config/chrome-remote-desktop/host#*.json" >/dev/null
 }
 
 install_chromoting() {
@@ -900,16 +1046,30 @@ install_chromoting() {
 
 is_elf_binary() {
     local file="$1"
-    [[ -s "$file" ]] || return 1
-    local magic=""
+    [[ -f "$file" && -r "$file" && -s "$file" ]] || return 1
+
+    local hdr=""
     if command -v od >/dev/null 2>&1; then
-        magic="$(od -An -tx1 -N4 "$file" 2>/dev/null | tr -d ' \t\n\r')"
-        [[ "$magic" == "7f454c46" ]]
+        hdr="$(LC_ALL=C od -An -tx1 -N20 "$file" 2>/dev/null | tr -d ' \t\n\r' || true)"
+    elif command -v hexdump >/dev/null 2>&1; then
+        hdr="$(LC_ALL=C hexdump -vn20 -e '20/1 "%02x"' "$file" 2>/dev/null || true)"
     else
-        # Fallback: verify ELF header via head + tr
-        magic="$(LC_ALL=C head -c 4 "$file" 2>/dev/null | tr -d '\177' || true)"
-        [[ "$magic" == "ELF" ]]
+        return 1
     fi
+
+    [[ "${#hdr}" -eq 40 && "${hdr:0:8}" == "7f454c46" ]] || return 1
+
+    case "${GO_ARCH:-}" in
+        amd64)
+            [[ "${hdr:8:4}" == "0201" && "${hdr:36:4}" == "3e00" ]]
+            ;;
+        arm64)
+            [[ "${hdr:8:4}" == "0201" && "${hdr:36:4}" == "b700" ]]
+            ;;
+        *)
+            return 0
+            ;;
+    esac
 }
 
 resolve_go_version() {
@@ -933,6 +1093,7 @@ acquire_mce_binary() {
 
     # Tier 1: user-supplied binary
     if [[ -n "$MCE_BIN" ]]; then
+        is_elf_binary "$MCE_BIN" || die "Supplied steamos-mce binary is not a valid Linux ${ARCH} ELF binary: $MCE_BIN"
         log "Using supplied steamos-mce binary: $MCE_BIN"
         cp -f "$MCE_BIN" "$dest_bin"
         chmod +x "$dest_bin"
@@ -940,8 +1101,15 @@ acquire_mce_binary() {
     fi
 
     # Tier 2: prebuilt GitHub Release binary (if available)
+    local release_urls=()
+    if [[ -n "$GO_ARCH" ]]; then
+        release_urls=(
+            "${MCE_RELEASE_BASE_URL}/steamos-mce-linux-${GO_ARCH}"
+            "${MCE_RELEASE_BASE_URL}/steamos-mce"
+        )
+    fi
     local url dl_tmp="$TMP_WORK_DIR/steamos-mce.dl"
-    for url in "${MCE_RELEASE_URLS[@]}"; do
+    for url in "${release_urls[@]}"; do
         if curl -fsSL --retry 2 -o "$dl_tmp" "$url" 2>/dev/null && is_elf_binary "$dl_tmp"; then
             log "Downloaded prebuilt steamos-mce release binary."
             mv -f "$dl_tmp" "$dest_bin"
@@ -984,32 +1152,70 @@ acquire_mce_binary() {
     chmod +x "$dest_bin"
 }
 
-configure_mce_env() {
-    if [[ -z "$MCE_ALLOW" && -z "$MCE_PORT" ]]; then
+load_existing_mce_env() {
+    local env_file="${1:-$MCE_ENV_FILE}"
+    local use_sudo="${2:-0}"
+    MCE_EXISTING_PORT=""
+    MCE_EXISTING_ALLOW=""
+
+    local content=""
+    if [[ -r "$env_file" ]]; then
+        content="$(cat "$env_file" 2>/dev/null || true)"
+    elif [[ "$use_sudo" -eq 1 ]] && sudo -n test -r "$env_file" 2>/dev/null; then
+        content="$(sudo -n cat "$env_file" 2>/dev/null || true)"
+    else
         return 0
     fi
 
-    local env_file="/etc/default/steamos-mce"
+    local line trimmed val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="$(trim_whitespace "$line")"
+        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+        if [[ "$trimmed" == STEAMOS_MCE_PORT=* ]]; then
+            val="$(trim_whitespace "${trimmed#STEAMOS_MCE_PORT=}")"
+            MCE_EXISTING_PORT="$(strip_matching_quotes "$val")"
+        elif [[ "$trimmed" == STEAMOS_MCE_ALLOW=* ]]; then
+            val="$(trim_whitespace "${trimmed#STEAMOS_MCE_ALLOW=}")"
+            MCE_EXISTING_ALLOW="$(strip_matching_quotes "$val")"
+        fi
+    done <<< "$content"
+}
+
+configure_mce_env() {
+    if [[ "$MCE_ALLOW_ACTION" == "keep" && "$MCE_PORT_ACTION" == "keep" ]]; then
+        return 0
+    fi
+
+    local env_file="$MCE_ENV_FILE"
+    local env_exists=0
+    if sudo test -f "$env_file" 2>/dev/null; then
+        env_exists=1
+    fi
+    if [[ "$env_exists" -eq 0 && "$MCE_ALLOW_ACTION" != "set" && "$MCE_PORT_ACTION" != "set" ]]; then
+        return 0
+    fi
+
     local tmp_env="$TMP_WORK_DIR/steamos-mce.env"
     : > "$tmp_env"
 
-    if sudo test -f "$env_file" 2>/dev/null; then
-        local line
+    if [[ "$env_exists" -eq 1 ]]; then
+        local line trimmed
         while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -n "$MCE_ALLOW" && "$line" == STEAMOS_MCE_ALLOW=* ]] && continue
-            [[ -n "$MCE_PORT" && "$line" == STEAMOS_MCE_PORT=* ]] && continue
+            trimmed="$(trim_whitespace "$line")"
+            [[ "$MCE_ALLOW_ACTION" != "keep" && "$trimmed" == STEAMOS_MCE_ALLOW=* ]] && continue
+            [[ "$MCE_PORT_ACTION" != "keep" && "$trimmed" == STEAMOS_MCE_PORT=* ]] && continue
             printf '%s\n' "$line" >> "$tmp_env"
         done < <(sudo cat "$env_file")
     fi
 
-    if [[ -n "$MCE_ALLOW" ]]; then
+    if [[ "$MCE_ALLOW_ACTION" == "set" && -n "$MCE_ALLOW" ]]; then
         printf 'STEAMOS_MCE_ALLOW=%s\n' "$MCE_ALLOW" >> "$tmp_env"
     fi
-    if [[ -n "$MCE_PORT" ]]; then
+    if [[ "$MCE_PORT_ACTION" == "set" && -n "$MCE_PORT" ]]; then
         printf 'STEAMOS_MCE_PORT=%s\n' "$MCE_PORT" >> "$tmp_env"
     fi
 
-    sudo install -d -m 0755 /etc/default
+    sudo install -d -m 0755 "$(dirname "$env_file")"
     sudo install -m 0644 "$tmp_env" "$env_file"
     sudo systemctl restart steamos-mce.service
 }
@@ -1118,11 +1324,12 @@ print_summary() {
     fi
 
     if [[ "$DO_MCE" -eq 1 ]]; then
-        local port_display="${MCE_PORT:-5151}"
+        load_existing_mce_env "$MCE_ENV_FILE" 1
+        local port_display="${MCE_EXISTING_PORT:-5151}"
         printf '\n[SteamOS-MCE]\n'
         printf '  Service   : steamos-mce.service (enabled & active on port %s)\n' "$port_display"
-        if [[ -n "$MCE_ALLOW" ]]; then
-            printf '  Allowlist : %s\n' "$MCE_ALLOW"
+        if [[ -n "$MCE_EXISTING_ALLOW" ]]; then
+            printf '  Allowlist : %s\n' "$MCE_EXISTING_ALLOW"
         fi
         printf '  Logs      : journalctl -u steamos-mce.service -f\n'
     fi
